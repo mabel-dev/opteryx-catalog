@@ -207,6 +207,49 @@ def test_malformed_element_tables_refuse_the_whole_create(vertices, edges, messa
     assert _audit(capsys) == []
 
 
+def test_included_graphs_are_stored_and_may_supply_the_vertex_tables():
+    catalog = _catalog()
+    edge = {**EDGES[0], "destination": (["city_id"], "theirs", ["id"])}
+    catalog.create_property_graph(
+        "ops.g", STATEMENT, author="alice", vertex_tables=VERTICES[:1], edge_tables=[edge],
+        includes=["public.security.threat_graph"],
+    )  # fmt: skip
+    record = catalog.load_property_graph("ops.g")
+    assert record["includes"] == ["public.security.threat_graph"]
+    assert record["edge-tables"][0]["destination"]["vertex"] == "theirs"
+
+    catalog.create_property_graph(
+        "ops.only", STATEMENT, author="alice", vertex_tables=[], edge_tables=[], includes=["a.b.c"]
+    )
+    assert catalog.load_property_graph("ops.only")["vertex-tables"] == []
+    assert catalog.load_property_graph("ops.only")["includes"] == ["a.b.c"]
+
+
+def test_a_graph_without_includes_records_an_empty_list():
+    catalog = _catalog()
+    catalog.create_property_graph(
+        "ops.g", STATEMENT, author="alice", vertex_tables=VERTICES, edge_tables=EDGES
+    )
+    assert catalog.load_property_graph("ops.g")["includes"] == []
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"includes": ["a.b.c"]}, "need vertex_tables"),
+        (
+            {"vertex_tables": VERTICES, "edge_tables": [], "includes": [["a", "b"]]},
+            "list of strings",
+        ),
+    ],
+)
+def test_malformed_includes_refuse_the_whole_create(kwargs, message):
+    catalog = _catalog()
+    with pytest.raises(ValueError, match=message):
+        catalog.create_property_graph("ops.g", STATEMENT, author="alice", **kwargs)
+    assert not catalog.property_graph_exists("ops.g")
+
+
 def test_list_property_graphs():
     catalog = _catalog()
     assert catalog.list_property_graphs("ops") == []

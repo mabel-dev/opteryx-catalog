@@ -1007,7 +1007,7 @@ def _graph_strings(value: Any, what: str) -> list[str]:
     return list(value)
 
 
-def _graph_element(element: dict, edge: bool, vertex_names: frozenset) -> dict:
+def _graph_element(element: dict, edge: bool, vertex_names: frozenset | None) -> dict:
     """One element table, from the binder's rendering to the stored shape.
 
     The binder renders properties as `(column, name)` pairs and each endpoint as
@@ -1046,7 +1046,8 @@ def _graph_element(element: dict, edge: bool, vertex_names: frozenset) -> dict:
                 f"edge `{name}` {end} must be (key, vertex, references), got {triple!r}"
             )
         key, vertex, references = triple
-        if vertex not in vertex_names:
+        # None: the graph includes others, and the vertex may be one of theirs.
+        if vertex_names is not None and vertex not in vertex_names:
             # The one cross-reference a reader relies on to draw the edge at all.
             raise ValueError(f"edge `{name}` {end} names `{vertex}`, which is not a vertex table")
         stored[end] = {
@@ -1057,8 +1058,12 @@ def _graph_element(element: dict, edge: bool, vertex_names: frozenset) -> dict:
     return stored
 
 
-def _property_graph_elements(vertex_tables: list, edge_tables: list) -> dict:
-    """The `vertex-tables` / `edge-tables` fields of a property graph record.
+def _property_graph_elements(vertex_tables: list, edge_tables: list, includes: list) -> dict:
+    """The `vertex-tables` / `edge-tables` / `includes` fields of a property graph record.
+
+    `includes` are the full names of the graphs this one INCLUDES. Their element
+    tables are not copied here: they are read from those graphs when this one is,
+    so an edge of this graph may end on a vertex table that is one of theirs.
 
     This is the engine's bound definition, re-shaped for Firestore and checked
     only as far as a reader depends on it (strings where strings are expected,
@@ -1066,15 +1071,17 @@ def _property_graph_elements(vertex_tables: list, edge_tables: list) -> dict:
     validity, and name/label uniqueness are the binder's job and are not
     repeated here - the catalog has no schema to check them against.
     """
-    if not isinstance(vertex_tables, (list, tuple)) or not vertex_tables:
+    includes = _graph_strings(includes, "includes")
+    if not isinstance(vertex_tables, (list, tuple)) or not (vertex_tables or includes):
         raise ValueError("a property graph needs at least one vertex table")
     if not isinstance(edge_tables, (list, tuple)):
         raise ValueError(f"edge_tables must be a list, got {edge_tables!r}")  # noqa: TRY004
     vertices = [_graph_element(v, False, frozenset()) for v in vertex_tables]
-    vertex_names = frozenset(v["name"] for v in vertices)
+    vertex_names = None if includes else frozenset(v["name"] for v in vertices)
     return {
         "vertex-tables": vertices,
         "edge-tables": [_graph_element(e, True, vertex_names) for e in edge_tables],
+        "includes": includes,
     }
 
 
@@ -4029,8 +4036,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         description: str | None = None,
         vertex_tables: list[dict] | None = None,
         edge_tables: list[dict] | None = None,
+        includes: list[str] | None = None,
     ) -> dict:
         """Store a property graph's canonical definition; returns the stored record.
+
+        `includes` are the full names of the graphs the statement INCLUDES, stored
+        as `includes` beside the element tables and only with them.
 
         `vertex_tables` and `edge_tables` are the bound element tables exactly
         as the engine's binder renders them (`_Element.rendered()`), stored as
@@ -4054,8 +4065,10 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             )
         # Shape-checked before anything is read or written, so a malformed
         # structure refuses the whole create rather than landing half a record.
+        if includes and vertex_tables is None:
+            raise ValueError("includes are part of the structure and need vertex_tables")
         elements = (
-            _property_graph_elements(vertex_tables, edge_tables)
+            _property_graph_elements(vertex_tables, edge_tables, includes or [])
             if vertex_tables is not None
             else {}
         )
