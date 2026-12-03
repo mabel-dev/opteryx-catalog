@@ -92,6 +92,10 @@ from .exceptions import WorkspaceNotFound
 from .exceptions import WorkspaceStorageReclaimFailed
 from .favourites import FAVOURITES_DOC
 from .favourites import STARRED_SUBCOLLECTION
+
+# Fieldnotes (control.opteryx `routes/v1/fieldnotes.py`), cleared with the
+# workspace. Their reader and writer live in control; only the name is here.
+FIELDNOTES_DOC = "$fieldnotes"
 from .iops.base import FileIO
 from .resource_types import ResourceType
 from .schedules import next_due_ms
@@ -2943,6 +2947,15 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             self._catalog_ref.document(FAVOURITES_DOC).collection(STARRED_SUBCOLLECTION)
         )
 
+        # Fieldnotes (`$fieldnotes/items`, defined and served by
+        # control.opteryx) and each principal's starred fieldnotes
+        # (`$fieldnotes/starred`). Workspace-level assets with no other
+        # cleanup: left behind, a workspace later created under this name
+        # opens already holding someone else's live pages, which run against
+        # ITS data for anyone who can read it. Cleared by name for the same
+        # reason as the favourites.
+        self._delete_fieldnotes()
+
         # The billing index (`$billing/billing-account`), for a sharper reason
         # than the grants: the account listing and the storage-billing sweep
         # are DRIVEN by it. Left behind, a dropped workspace does not merely
@@ -2973,6 +2986,13 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             resource=self.workspace,
             author=author,
         )
+
+    def _delete_fieldnotes(self) -> None:
+        """Clear `$fieldnotes`: its items, every star list, then the document."""
+        fieldnotes = self._catalog_ref.document(FIELDNOTES_DOC)
+        self._delete_subcollection(fieldnotes.collection("items"))
+        self._delete_subcollection(fieldnotes.collection("starred"))
+        fieldnotes.delete()
 
     def _unlink_bound_workspace(self, author: str) -> None:
         """Drop an externally-bound workspace by unlinking it.
@@ -3015,6 +3035,10 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self._delete_subcollection(
             self._catalog_ref.document(FAVOURITES_DOC).collection(STARRED_SUBCOLLECTION)
         )
+
+        # And the fieldnotes, for the reason drop_workspace gives: a page
+        # left behind runs against whatever is created under this name next.
+        self._delete_fieldnotes()
 
         # And the billing index, for the reason drop_workspace gives: it is
         # what the account listing and billing attribution read, so a stale

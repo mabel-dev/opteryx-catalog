@@ -401,6 +401,27 @@ def test_drop_workspace_clears_the_favourites():
     assert log.index(("delete", "alice")) < log.index(("delete", "$properties"))
 
 
+def test_drop_workspace_clears_the_fieldnotes_and_their_stars():
+    """`$fieldnotes` (control.opteryx's live pages, opteryx.app#573) has no
+    other cleanup. Left behind, a workspace later created under this name
+    opens already holding someone else's pages, running against its data."""
+    catalog, catalog_collection, _dropped, log = _catalog_with_contents(
+        props_data={"deletion_protection": False},
+        collections={},
+    )
+    fieldnotes = catalog_collection.document("$fieldnotes")
+    fieldnotes.collection("items")._docs["cve"] = _DocRef("cve", data={"definition": "{}"}, exists=True, log=log)
+    fieldnotes.collection("starred")._docs["carol"] = _DocRef("carol", data={"names": ["cve"]}, exists=True, log=log)
+
+    with patch("opteryx_catalog.opteryx_catalog.send_webhook"):
+        catalog.drop_workspace(author="alice")
+
+    assert ("delete", "cve") in log
+    assert ("delete", "carol") in log
+    assert ("delete", "$fieldnotes") in log
+    assert log.index(("delete", "cve")) < log.index(("delete", "$properties"))
+
+
 def test_drop_workspace_clears_the_billing_index():
     """`$billing/billing-account/current` is what the account listing and the
     storage-billing sweep are driven by. Left behind, a dropped workspace is
@@ -797,6 +818,17 @@ def test_unlink_still_clears_the_favourites():
         catalog.drop_workspace(author="alice")
 
     assert ("delete", "reader@example.com") in log
+
+
+def test_unlink_still_clears_the_fieldnotes():
+    catalog, catalog_collection, _reached, log = _bound_catalog()
+    catalog_collection.document("$fieldnotes").collection("items").document("cve")
+
+    with patch("opteryx_catalog.opteryx_catalog.send_webhook"):
+        catalog.drop_workspace(author="alice")
+
+    assert ("delete", "cve") in log
+    assert ("delete", "$fieldnotes") in log
 
 
 def test_unlink_is_still_gated_by_deletion_protection():
