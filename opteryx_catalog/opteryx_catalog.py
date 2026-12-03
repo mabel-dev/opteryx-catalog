@@ -9032,6 +9032,43 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             columns=columns,
         )
 
+    def set_dataset_property(
+        self,
+        identifier: str | tuple,
+        name: str,
+        value: str,
+        author: str | None = None,
+    ) -> None:
+        """Set one entry of the dataset's ``properties`` map (``ALTER TABLE ... SET TBLPROPERTIES``).
+
+        Only the named key is written; the rest of the map is left as it is. Which
+        keys exist and what their values may be is decided by the engine, which
+        refuses any other before reaching here.
+
+        Raises:
+            DatasetNotFound: If the dataset does not exist.
+        """
+        if isinstance(identifier, (tuple, list)):
+            collection, dataset_name = identifier[0], identifier[1]
+        else:
+            collection, dataset_name = identifier.split(".")
+
+        doc_ref = self._dataset_doc_ref(collection, dataset_name)
+        if not doc_ref.get().exists:
+            raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
+        doc_ref.update({f"properties.{name}": value})
+
+        emit_audit(
+            "set_property",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            property=name,
+            value=value,
+        )
+
     def alter_dataset_schema(
         self,
         identifier: str | tuple,
