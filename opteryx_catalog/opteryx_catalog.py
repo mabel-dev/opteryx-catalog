@@ -96,6 +96,15 @@ from .favourites import STARRED_SUBCOLLECTION
 # Fieldnotes (control.opteryx `routes/v1/fieldnotes.py`), cleared with the
 # workspace. Their reader and writer live in control; only the name is here.
 FIELDNOTES_DOC = "$fieldnotes"
+
+# A collection name nothing may create, because grants already use it for
+# something that is not data: `{ws}.fieldnotes.{name}` names fieldnote `{name}`
+# (opteryx_access `FIELDNOTES_COLLECTION` / `fieldnote_resource`), so an owner
+# publishes a fieldnote with an ordinary grant. A real collection by this name
+# would put its tables under the same patterns - a grant meant for one would
+# open the other. Spelled here rather than imported: this package does not
+# depend on opteryx_access (see `favourites.py`).
+RESERVED_COLLECTIONS = frozenset({"fieldnotes"})
 from .iops.base import FileIO
 from .resource_types import ResourceType
 from .schedules import next_due_ms
@@ -3649,6 +3658,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 f"collection name may not contain a dot: {collection!r} - qualified "
                 "names are parsed as 'workspace.collection.dataset' and a dotted "
                 "collection would make that split ambiguous"
+            )
+        if collection.strip().lower() in RESERVED_COLLECTIONS:
+            raise ValueError(
+                f"collection name {collection!r} is reserved: grants use "
+                f"'<workspace>.{collection.strip().lower()}.<name>' to name the workspace's "
+                "fieldnotes, so no collection may take it"
             )
         doc_ref = self._collection_ref(collection)
         if doc_ref.get().exists:

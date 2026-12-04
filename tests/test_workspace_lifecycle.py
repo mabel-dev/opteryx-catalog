@@ -740,6 +740,21 @@ def test_create_collection_initializes_lock_fields_to_none():
     assert coll_ref.written["locked-at-ms"] is None
 
 
+@pytest.mark.parametrize("name", ["fieldnotes", "FieldNotes", " fieldnotes "])
+def test_create_collection_refuses_the_reserved_fieldnotes_name(name):
+    """`{ws}.fieldnotes.{name}` names a fieldnote in grants; no data may live there."""
+    catalog = object.__new__(OpteryxCatalog)
+    catalog.workspace = "ws"
+    log = []
+    coll_ref = _DocRef("coll", exists=False, log=log)
+    catalog._collection_ref = lambda c: coll_ref
+
+    with pytest.raises(ValueError, match="reserved"):
+        catalog.create_collection(name, author="alice")
+
+    assert coll_ref.written is None
+
+
 # ---------------------------------------------------------------------------
 # Dropping an EXTERNALLY-BOUND workspace unlinks it
 #
