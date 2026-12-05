@@ -181,3 +181,20 @@ class _ListingRef:
 
     def collection(self, name):
         return _Listing(self._client, self.path + (name,))
+
+
+def test_creation_writes_sort_orders_and_maintenance_policy(catalog):
+    """A commit no longer writes these two fields (it carries the stored ones), so
+    creation is the one whole-document write that must put them there."""
+    catalog.create_dataset("coll.tbl", None, author="alice")
+
+    stored = catalog.firestore_client.docs[("ws", "coll", "datasets", "tbl")]
+    assert stored["sort-orders"] == []
+    # Likewise every other field a commit now carries rather than writes.
+    assert stored["properties"] == {}
+    for key in ("description", "describer", "suspended-at-ms", "suspended-by"):
+        assert key in stored and stored[key] is None
+    assert stored["maintenance-policy"] == {
+        "retained-snapshot-age-days": None,
+        "compaction-policy": "performance",
+    }

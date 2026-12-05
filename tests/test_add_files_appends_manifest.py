@@ -100,10 +100,9 @@ def test_re_adding_known_files_keeps_the_manifest_and_its_totals():
 def test_an_older_encoders_manifest_is_re_encoded_once_then_appended_to():
     mapping, ds, paths = _seeded("append_legacy")
     ds.add_files(paths[:1], author="tester")
-    # Stand in for an older encoder: the parent manifest lacks the vidx columns.
+    # Stand in for an older encoder: the parent manifest lacks row_group_count.
     mapping[ds.snapshot().manifest_list] = patch_columns(
-        _manifest(mapping, ds),
-        drop=["vidx_ids", "vidx_paths", "vidx_bytes", "vidx_footer_bytes", "vidx_logical_bytes"],
+        _manifest(mapping, ds), drop=["row_group_count"]
     )
 
     ds.add_files(paths[1:2], author="tester")

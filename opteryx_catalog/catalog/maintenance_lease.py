@@ -1,20 +1,18 @@
 """
-The per-dataset maintenance lease (opteryx-core docs/VECTOR_INDEX_DESIGN.md §5.7, D-14).
+The per-dataset maintenance lease.
 
-Compaction and index builds never run at the same time on a dataset. The commit
-compare-and-set already stops either from overwriting the other, but only at the END: an
-index build that loses spends minutes of embedding for nothing, and a compaction that
-retires a file mid-build forces the build to start over. The lease stops the overlap up
-front; correctness still rests on the CAS.
+Two compactions never run at the same time on a dataset. The commit compare-and-set
+already stops either from overwriting the other, but only at the END, after the loser has
+rewritten its files for nothing. The lease stops the overlap up front; correctness still
+rests on the CAS.
 
 One document per dataset, `maintenance/lease`, claimed in one Firestore transaction (read,
 check free or expired, set) - the `claim_trigger_fire` pattern. The holder renews while it
 works and releases after its commit. An expired lease (a crashed holder) can be claimed;
 that holder's uncommitted files are orphans for deep clean.
 
-Taken by every compaction, `REFRESH INDEX`, and the build a `sync` CREATE INDEX runs. NOT
-by INSERT/CTAS/MERGE/DELETE/UPDATE, including a sync index's build inside them: they index
-only their own new files, which no compaction can have selected yet.
+Taken by every compaction. NOT by INSERT/CTAS/MERGE/DELETE/UPDATE: they add or delete
+rows without retiring files, which the CAS alone keeps correct.
 
 `claim-id` identifies one claim, so a holder that renews or releases late can never act on
 a later claim - even one by the same holder.
@@ -29,7 +27,7 @@ from dataclasses import dataclass
 from .orphan_quarantine import MAINTENANCE_SUBCOLLECTION  # noqa: F401 - re-exported
 
 LEASE_DOCUMENT = "lease"
-LEASE_OPERATIONS = frozenset({"compaction", "index-build"})
+LEASE_OPERATIONS = frozenset({"compaction"})
 MAX_LEASE_SECONDS = 3600
 
 

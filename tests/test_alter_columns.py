@@ -459,3 +459,121 @@ def test_a_column_change_keeps_the_datasets_provenance(dataset):
 
     assert committed["read_sources"] == []
     assert committed["preserves_sources"] is True
+
+
+# --- files that predate a column the schema has -------------------------------
+#
+# `declare_embedding_column` adds a column to the SCHEMA and rewrites no file, so
+# files written before it lack the column (readers NULL-fill it). Dropping,
+# renaming or retyping that column changes nothing in such a file; the patcher
+# refuses a name it cannot find, so each file is handed only the changes to
+# columns it holds.
+
+
+def _write_with_embedding(rows=200):
+    """A file written AFTER the declaration: it carries the embedding column."""
+    from draken.interop.vector_sequence import vector_from_sequence
+    from draken.morsels.morsel import Morsel
+    from rugo.parquet import write_parquet
+
+    morsel = Morsel.from_vectors(
+        ["id", "small", "label", "label_embedding"],
+        [
+            vector_from_sequence(list(range(rows)), dtype="INT64"),
+            vector_from_sequence([(i % 600) - 300 for i in range(rows)], dtype="INT16"),
+            vector_from_sequence([f"r{i % 7}" for i in range(rows)], dtype="VARCHAR"),
+            vector_from_sequence([i % 5 for i in range(rows)], dtype="INT32"),
+        ],
+    )
+    return write_parquet(morsel, compression="zstd")
+
+
+def _declared(dataset, with_post_declaration_file=True):
+    """`dataset` whose schema has `label_embedding`; file 0 predates it."""
+    from opteryx_catalog.catalog.dataset import RelationSchema
+    from opteryx_catalog.catalog.dataset import SchemaColumn
+
+    ds, store, catalog, paths, committed = dataset
+    if with_post_declaration_file:
+        store[paths[1]] = _write_with_embedding()
+    names = ["id", "small", "label", "label_embedding"]
+    ds.schema = lambda *a, **k: RelationSchema(
+        name="coll.tbl", columns=[SchemaColumn(name=n, type="VARCHAR") for n in names]
+    )
+    return ds, store, catalog, paths, committed
+
+
+def test_drop_of_a_column_an_older_file_lacks_carries_that_file_unchanged(dataset):
+    ds, store, catalog, paths, committed = _declared(dataset)
+    before = store[paths[0]]
+
+    ds.alter_columns(drop=["label_embedding"], author="alice")
+
+    assert catalog.altered["drop"] == ["label_embedding"]
+    old, new = (store[p] for p in committed["files"])
+    # The file that never had the column: same bytes, at a NEW path.
+    assert old == before
+    assert not set(committed["files"]) & set(paths)
+    # The file that had it: dropped.
+    assert set(_read(new)) == {"id", "small", "label"}
+
+
+def test_drop_when_no_file_has_the_column_yet(dataset):
+    """The opteryx-core repro: declare on a table written before, then drop -
+    every file predates the column."""
+    ds, store, catalog, paths, committed = _declared(dataset, with_post_declaration_file=False)
+    frozen = [store[p] for p in paths]
+
+    ds.alter_columns(drop=["label_embedding"], author="alice")
+
+    assert [store[p] for p in committed["files"]] == frozen
+    assert catalog.altered["drop"] == ["label_embedding"]
+
+
+def test_rename_of_a_column_an_older_file_lacks(dataset):
+    ds, store, _catalog, paths, committed = _declared(dataset)
+    before = store[paths[0]]
+
+    ds.alter_columns(rename={"label_embedding": "vec"}, author="alice")
+
+    old, new = (store[p] for p in committed["files"])
+    assert old == before
+    assert set(_read(new)) == {"id", "small", "label", "vec"}
+
+
+def test_retype_of_a_column_an_older_file_lacks(dataset):
+    ds, store, _catalog, paths, committed = _declared(dataset)
+    before = store[paths[0]]
+
+    ds.alter_columns(
+        retype={
+            "label_embedding": {"type": "INT64", "donor": _donor("label_embedding", 1, "INT64")}
+        },
+        author="alice",
+    )
+
+    old, new = (store[p] for p in committed["files"])
+    assert old == before
+    assert _read(new)["label_embedding"] == [i % 5 for i in range(200)]
+
+
+def test_other_changes_still_apply_to_a_file_lacking_one_column(dataset):
+    """Only the changes to the missing column are skipped for that file."""
+    ds, store, _catalog, _paths, committed = _declared(dataset)
+
+    ds.alter_columns(drop=["label_embedding", "label"], rename={"id": "key"}, author="alice")
+
+    for path in committed["files"]:
+        assert set(_read(store[path])) == {"key", "small"}
+
+
+def test_a_column_missing_from_the_schema_is_still_refused(dataset):
+    ds, store, catalog, _paths, committed = _declared(dataset)
+    files_before = dict(store)
+
+    with pytest.raises(ValueError, match="no column named 'nothing'"):
+        ds.alter_columns(drop=["nothing"], author="alice")
+
+    assert store == files_before
+    assert catalog.altered is None
+    assert committed == {}

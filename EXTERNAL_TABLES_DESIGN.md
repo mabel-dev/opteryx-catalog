@@ -228,7 +228,6 @@ the document, so planning and the Studio have totals without a LIST.
 | MV source, commit-triggered | Refused | No commits, so no trigger can fire. |
 | MV source, schedule-triggered | Allowed | |
 | Views | Allowed | |
-| Vector indexes | Refused, v1 | They are keyed by file path and ordinal and assume immutable files. |
 
 Provenance: a read records the dataset with `snapshot_id = None` and a
 fingerprint of the `(path, generation)` set it read, so "what did this MV

@@ -46,13 +46,6 @@ from .provenance import is_self
 from .provenance import merge_sources
 from .provenance import normalize_produced_by
 from .provenance import normalize_read_sources
-from .vector_indexes import IndexBuildTask
-from .vector_indexes import IndexFiles
-from .vector_indexes import index_files
-from .vector_indexes import index_files as index_files_record
-from .vector_indexes import index_refs
-from .vector_indexes import index_totals
-from .vector_indexes import with_index_refs
 
 # Stable node identifier for this process (hex-mac-hex-pid)
 _NODE = f"{uuid.getnode():x}-{os.getpid():x}"
@@ -65,11 +58,9 @@ _NODE = f"{uuid.getnode():x}-{os.getpid():x}"
 MAX_ANCESTOR_WALK = 200
 
 # Commits an append may be rebased over (`SimpleDataset._rebase_onto_current`): they add
-# rows or change no rows - compaction rewrites files, the others touch only statistics or
-# index sidecars. Anything not listed keeps the race (architect, 2026-11-03).
-REBASE_SAFE_OPERATIONS = frozenset(
-    {"append", "add-files", "compact", "statistics-refresh", "index-build", "index-drop"}
-)
+# rows or change no rows - compaction rewrites files, statistics-refresh touches only
+# statistics. Anything not listed keeps the race (architect, 2026-11-03).
+REBASE_SAFE_OPERATIONS = frozenset({"append", "add-files", "compact", "statistics-refresh"})
 
 # add_files tries its commit this many times: the first, then a rebase per race lost.
 ADD_FILES_COMMIT_ATTEMPTS = 3
@@ -517,6 +508,14 @@ class SchemaColumn:
     # so the engine's PostgreSQL reader refuses a column without it. None for
     # every native column, and for an entry written before it was recorded.
     remote_type: int | None = None
+    # What the column is FOR, when it is not ordinary data - e.g.
+    # ``{"type": "vector_index", "describes": "body"}`` for the embedding
+    # column an engine fills from `body` on every write. The engine derives
+    # behaviour from it (a vector_index column is not part of ``SELECT *``);
+    # the catalog stores it and hands it back unchanged, and never stores a
+    # separate "hidden" flag. None for an ordinary column - stored ABSENT,
+    # not null, so a column nobody gave a purpose carries no such key.
+    purpose: dict | None = None
 
 
 @dataclass
@@ -547,6 +546,7 @@ def relation_schema_from_stored(name: str, stored_columns) -> RelationSchema:
                 nullable=c.get("nullable", True),
                 id=c.get("id"),
                 remote_type=c.get("remote-type"),
+                purpose=c.get("purpose"),
             )
             for c in stored_columns or []
         ],
@@ -1576,7 +1576,6 @@ class SimpleDataset(Dataset):
             "total-files-size": total_files_size,
             "total-data-size": total_data_size,
             "total-records": total_records,
-            **index_totals(entries),
         }
 
     def _warn_if_summary_disagrees(self, snapshot, entries: list[dict]) -> None:
@@ -1721,11 +1720,9 @@ class SimpleDataset(Dataset):
             self.metadata.sources_complete = False
 
     def _after_commit(self, author: str | None, snapshot: Snapshot) -> None:
-        """Fire this dataset's triggers, and its async vector indexes' refreshes, for a
-        just-landed commit.
+        """Fire this dataset's triggers for a just-landed commit.
 
-        Index refreshes fire for every commit that added data files (see
-        `fire_index_refreshes`). Triggers fire only for user-created snapshots - `refresh_manifest`, compaction and
+        Triggers fire only for user-created snapshots - `refresh_manifest`, compaction and
         expiration also land snapshots, and a housekeeping pass must not
         re-run every materialized view (`user_created` is authoritative, see
         `snapshot()`). Never raises into the commit path: `fire_triggers`
@@ -1734,22 +1731,6 @@ class SimpleDataset(Dataset):
         """
         if self.catalog is None:
             return
-        # Vector index refreshes fire on ANY commit that added data files - a
-        # compaction's outputs included - before the user-created gate below.
-        if int((snapshot.summary or {}).get("added-data-files") or 0) > 0:
-            try:
-                from ..trigger_firing import fire_index_refreshes
-
-                fire_index_refreshes(
-                    self.catalog, self.identifier, author=author, snapshot_id=snapshot.snapshot_id
-                )
-            except Exception as exc:  # noqa: BLE001 - the commit already landed
-                _alert(
-                    exc,
-                    note="index refresh firing failed after commit",
-                    fingerprint=("after-commit-index-firing", self.identifier),
-                    context={"dataset": self.identifier},
-                )
         if getattr(snapshot, "user_created", None) is not True:
             return
         try:
@@ -2042,13 +2023,36 @@ class SimpleDataset(Dataset):
                     "Refusing to commit a schema its own files do not match."
                 ) from err
 
-            patched = patch_columns(
-                data,
-                drop=drop or None,
-                rename=rename or None,
-                add=add_donors or None,
-                retype=retype_donors or None,
-            )
+            # A file need not hold every column of the current schema: one
+            # written before `declare_embedding_column` lacks the embedding
+            # column (readers NULL-fill it). Dropping, renaming or retyping a
+            # column a file does not have changes nothing in THAT file, so each
+            # file is handed only the changes to columns it holds - the patcher
+            # refuses a name it cannot find. A name missing from the SCHEMA was
+            # already refused above, before any file was touched.
+            from rugo.parquet import read_metadata_from_memoryview
+
+            present = {
+                column.name
+                for column in read_metadata_from_memoryview(memoryview(data)).schema_columns
+            }
+            file_drop = [name for name in drop if name in present]
+            file_rename = {old: new for old, new in rename.items() if old in present}
+            file_retype = {name: d for name, d in retype_donors.items() if name in present}
+
+            if file_drop or file_rename or file_retype or add_donors:
+                patched = patch_columns(
+                    data,
+                    drop=file_drop or None,
+                    rename=file_rename or None,
+                    add=add_donors or None,
+                    retype=file_retype or None,
+                )
+            else:
+                # Nothing applies to this file: its bytes are already the new
+                # shape. Written to a new path all the same, as every file this
+                # method commits is - older snapshots keep what they named.
+                patched = data
 
             fname = f"{time.time_ns():x}-{self._get_node()}.parquet"
             data_path = f"{self.metadata.location}/data/{fname}"
@@ -2176,7 +2180,6 @@ class SimpleDataset(Dataset):
             "total-files-size": total_files_size,
             "total-data-size": total_data_size,
             "total-records": total_records,
-            **index_totals(new_entries),
         }
 
         # sequence number
@@ -2365,13 +2368,8 @@ class SimpleDataset(Dataset):
         produced_by: str | None = None,
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
-        index_files: dict | None = None,
     ):
         """Add data files to the dataset manifest without writing the files.
-
-        ``index_files`` (``{new file path: {index id: IndexFiles}}``) are a sync vector
-        index's files for the new files, built before this call and referenced in the
-        same snapshot (design §10, D-7).
 
         The files arrive in ONE of two forms: ``entries``, manifest entry dicts
         the writer built as it wrote (``DataFileWriter.close().to_dict()``), or
@@ -2409,7 +2407,6 @@ class SimpleDataset(Dataset):
             produced_by=produced_by,
             entries=entries,
             manifest=manifest,
-            index_files=index_files,
         )
         for attempt in range(1, ADD_FILES_COMMIT_ATTEMPTS + 1):
             if self.catalog and hasattr(self.catalog, "save_snapshot"):
@@ -2471,7 +2468,6 @@ class SimpleDataset(Dataset):
         produced_by: str | None = None,
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
-        index_files: dict | None = None,
     ) -> Snapshot:
         """Build add_files' snapshot in memory - manifest written to storage, the
         snapshot appended and the pointer advanced on `self.metadata` - without
@@ -2488,7 +2484,6 @@ class SimpleDataset(Dataset):
             produced_by=produced_by,
             entries=entries,
             manifest=manifest,
-            index_files=index_files,
         )[0]
 
     def _stage_add_files_entries(
@@ -2501,7 +2496,6 @@ class SimpleDataset(Dataset):
         produced_by: str | None = None,
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
-        index_files: dict | None = None,
     ) -> tuple[Snapshot, list[dict]]:
         """`_stage_add_files`, also returning the entries the commit adds."""
         entries = self._manifest_entries(entries, manifest, "add_files")
@@ -2529,7 +2523,6 @@ class SimpleDataset(Dataset):
             new_entries = self._entries_from_prebuilt(list(entries), existing)
         else:
             new_entries = self._build_entries_for_files(files, existing, footer_only=footer_only)
-        new_entries = self._attach_new_index_files(new_entries, index_files)
 
         # The cumulative manifest is the parent's row groups, copied, with the new
         # entries appended - its cost is the parent's compressed size, not its
@@ -2633,11 +2626,8 @@ class SimpleDataset(Dataset):
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
         borrowed_paths: Iterable[str] | None = None,
-        index_files: dict | None = None,
     ):
         """Truncate dataset (logical) and set manifest to provided files.
-
-        ``index_files``: a sync vector index's files for the new files (see add_files).
 
         - Writes a manifest that contains exactly the unique files provided,
           given as ``entries`` (manifest rows the writer built as it wrote -
@@ -2738,7 +2728,6 @@ class SimpleDataset(Dataset):
                         "Refusing to register a file whose statistics are unknown."
                     ) from err
                 new_entries.append(manifest_entry.to_dict())
-        new_entries = self._attach_new_index_files(new_entries, index_files)
 
         manifest_path = None
         if self.catalog and hasattr(self.catalog, "write_parquet_manifest"):
@@ -2782,7 +2771,6 @@ class SimpleDataset(Dataset):
             "total-files-size": total_files_size,
             "total-data-size": total_data_size,
             "total-records": total_records,
-            **index_totals(new_entries),
         }
 
         # Sequence number
@@ -2832,7 +2820,7 @@ class SimpleDataset(Dataset):
         self._expected_current_snapshot_id = self.metadata.current_snapshot_id
         self.metadata.current_snapshot_id = snapshot_id
 
-    def _persist_metadata(self) -> None:
+    def _persist_metadata(self, set_properties: dict | None = None) -> None:
         """Write the dataset document, conditional on the pointer not having moved.
 
         The condition is the whole point: every commit builds its manifest from a
@@ -2842,15 +2830,23 @@ class SimpleDataset(Dataset):
 
         A save that did not advance the pointer (an annotation, a description)
         passes no expectation - it is not racing anything.
+
+        `set_properties` are property keys this commit sets on purpose; the
+        catalog merges them onto the STORED properties in the same transaction
+        (a commit never writes `metadata.properties` whole). Passed only when
+        there are some, so a catalog stand-in without the keyword still works
+        for every other commit.
         """
         if not (self.catalog and hasattr(self.catalog, "save_dataset_metadata")):
             return
+        extra = {"set_properties": dict(set_properties)} if set_properties else {}
         self.catalog.save_dataset_metadata(
             self.identifier,
             self.metadata,
             expected_current_snapshot_id=getattr(
                 self, "_expected_current_snapshot_id", _NO_SNAPSHOT_EXPECTATION
             ),
+            **extra,
         )
         self._expected_current_snapshot_id = _NO_SNAPSHOT_EXPECTATION
 
@@ -3126,16 +3122,8 @@ class SimpleDataset(Dataset):
         agent: str = "opteryx-engine",
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
-        index_files: dict | None = None,
     ):
         """Retire whole data files and add their replacements, in ONE snapshot.
-
-        VECTOR INDEXES (design §5.6, D-14): compaction only merges files with the SAME
-        index coverage, and never embeds. When the retired files are indexed, every
-        output must arrive with its CARRIED index files for exactly that coverage, in
-        ``index_files`` (``{output path: {index id: IndexFiles}}``), so a compacted file
-        is never unindexed in a window where its inputs were indexed. Unindexed inputs
-        give unindexed outputs (``index_files`` empty). Anything else is refused.
 
         The commit half of compaction. The replacements arrive in ONE of two
         forms: ``entries``, manifest entry dicts the writer built as it wrote
@@ -3218,8 +3206,6 @@ class SimpleDataset(Dataset):
         if not new_entries:
             raise CompactionInvariantError("compaction_commit wrote no readable output files")
 
-        new_entries = self._attach_carried_index_files(replaced, new_entries, index_files)
-
         live_in = sum(
             int(e.get("record_count") or 0) - int(e.get("deleted_record_count") or 0)
             for e in replaced
@@ -3299,84 +3285,6 @@ class SimpleDataset(Dataset):
         self._after_commit(author, snap)
         return snap
 
-    def _attach_new_index_files(self, new_entries, index_files):
-        """Reference a sync index's files from the files this commit adds. Every key must
-        be one of them; every value an IndexFiles with its sizes."""
-        if not index_files:
-            return new_entries
-        added = {e.get("file_path") for e in new_entries}
-        unknown = sorted(set(index_files) - added)
-        if unknown:
-            raise ValueError(
-                f"{self.identifier}: index files given for files this commit does not add: {unknown}"
-            )
-        out = []
-        for entry in new_entries:
-            given = index_files.get(entry.get("file_path"))
-            if not given:
-                out.append(entry)
-                continue
-            refs = {}
-            for index_id, f in given.items():
-                if type(f) is not IndexFiles:
-                    raise ValueError(
-                        f"{self.identifier}: index {index_id} for {entry.get('file_path')} must be "
-                        "IndexFiles - paths AND the sizes the builder wrote."
-                    )
-                refs[index_id] = index_files_record(
-                    f.path,
-                    file_bytes=f.file_bytes,
-                    footer_bytes=f.footer_bytes,
-                    logical_bytes=f.logical_bytes,
-                )
-            out.append(with_index_refs(dict(entry), refs))
-        return out
-
-    def _attach_carried_index_files(self, replaced, new_entries, carried_files):
-        """Compaction's index rule (§5.6): one coverage in, the same coverage out."""
-        from opteryx_catalog.exceptions import CompactionInvariantError
-
-        coverages = {frozenset(index_refs(e)) for e in replaced}
-        if len(coverages) > 1:
-            raise CompactionInvariantError(
-                f"{self.identifier}: compaction may only merge files with the same vector index "
-                f"coverage; these inputs have {sorted(sorted(c) for c in coverages)}"
-            )
-        coverage = coverages.pop() if coverages else frozenset()
-        carried_files = dict(carried_files or {})
-        outputs = {e.get("file_path") for e in new_entries}
-        unknown = sorted(set(carried_files) - outputs)
-        if unknown:
-            raise CompactionInvariantError(
-                f"{self.identifier}: index files given for files this compaction does not write: {unknown}"
-            )
-        attached = []
-        for entry in new_entries:
-            carried = dict(carried_files.get(entry.get("file_path")) or {})
-            if set(carried) != coverage:
-                raise CompactionInvariantError(
-                    f"{self.identifier}: output {entry.get('file_path')} carries index files for "
-                    f"{sorted(carried)} but its inputs are indexed by {sorted(coverage)}; a "
-                    "compacted file must keep exactly its inputs' index coverage."
-                )
-            for index_id, f in carried.items():
-                if type(f) is not IndexFiles:
-                    raise ValueError(
-                        f"{self.identifier}: carried index {index_id} for {entry.get('file_path')} "
-                        "must be IndexFiles - paths AND the sizes the builder wrote."
-                    )
-            refs = {
-                index_id: index_files(
-                    f.path,
-                    file_bytes=f.file_bytes,
-                    footer_bytes=f.footer_bytes,
-                    logical_bytes=f.logical_bytes,
-                )
-                for index_id, f in carried.items()
-            }
-            attached.append(with_index_refs(dict(entry), refs) if refs else entry)
-        return attached
-
     def merge_commit(
         self,
         files: Iterable[str] | None = None,
@@ -3389,11 +3297,8 @@ class SimpleDataset(Dataset):
         produced_by: str | None = None,
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
-        index_files: dict | None = None,
     ) -> Snapshot:
         """Register data files AND mark row ordinals deleted, in ONE snapshot.
-
-        ``index_files``: a sync vector index's files for the new files (see add_files).
 
         This is `add_files` and `delete_rows` fused, and the fusion is the
         point rather than a convenience: MERGE replaces a row by marking the
@@ -3548,7 +3453,6 @@ class SimpleDataset(Dataset):
             added_entries = self._build_entries_for_files(
                 files, set(by_path), footer_only=footer_only
             )
-        added_entries = self._attach_new_index_files(added_entries, index_files)
 
         if not added_entries and newly_deleted == 0 and not removed_entries:
             raise ValueError(
@@ -4039,6 +3943,90 @@ class SimpleDataset(Dataset):
 
         return results
 
+    def commit_schema_only(
+        self,
+        schema_id: str,
+        author: str,
+        properties: dict | None = None,
+        commit_message: str | None = None,
+    ) -> Snapshot | None:
+        """Publish an already-written schema as a new snapshot over the SAME files.
+
+        For a change that alters the schema and nothing else (declaring an
+        embedding column): readers resolve a dataset's columns from its current
+        snapshot's ``schema_id``, so a schema the head snapshot does not name is
+        invisible until the next write. This takes a snapshot that names it.
+
+        The snapshot REUSES the parent's manifest path - no data file and no
+        manifest is written. Sharing is safe: a manifest is reclaimed only when
+        NO snapshot references it (``DatasetDeepClean.get_orphaned_manifests``).
+        Its summary carries the parent's totals with nothing added or deleted.
+        Files written under the old schema lack the new column; readers
+        NULL-fill it.
+
+        `properties`, when given, are merged onto the dataset's STORED properties
+        by the SAME conditional document write that moves `current-snapshot-id`
+        and `current-schema-id` (`_persist_metadata(set_properties=...)`), so a
+        property another writer set since this dataset was loaded survives.
+
+        Returns the new snapshot, or None when the dataset has no snapshot yet -
+        then there is nothing to re-point, and the caller publishes the schema
+        by pointer alone.
+
+        Operation ``schema``, ``user_created=False``: it changes no rows, so it
+        fires no triggers (`_after_commit` is not called) and leaves `sources`
+        unchanged.
+        """
+        if author is None:
+            raise ValueError("author must be provided when committing a schema change")
+        prev = self.snapshot(None)
+        if prev is None:
+            return None
+
+        snapshot_id = self._allocate_snapshot_id()
+        parent_summary = dict(getattr(prev, "summary", None) or {})
+        summary = {key: value for key, value in parent_summary.items() if key.startswith("total-")}
+        summary.update(
+            {
+                "added-data-files": 0,
+                "added-files-size": 0,
+                "added-data-size": 0,
+                "added-records": 0,
+                "deleted-data-files": 0,
+                "deleted-files-size": 0,
+                "deleted-data-size": 0,
+                "deleted-records": 0,
+            }
+        )
+
+        snap = Snapshot(
+            snapshot_id=snapshot_id,
+            timestamp_ms=int(time.time() * 1000),
+            author=author,
+            sequence_number=self._next_sequence_number(),
+            user_created=False,
+            operation_type="schema",
+            parent_snapshot_id=self.metadata.current_snapshot_id,
+            manifest_list=prev.manifest_list,
+            schema_id=schema_id,
+            commit_message=commit_message or f"schema change by {author}",
+            summary=summary,
+        )
+
+        # Reads nothing and changes no origin: an empty receipt, and the
+        # standing source list stays as it is.
+        self._stamp_provenance(snap, [], None, preserves_sources=True)
+        self.metadata.current_schema_id = schema_id
+        if properties:
+            self.metadata.properties = {**(self.metadata.properties or {}), **properties}
+        self.metadata.snapshots.append(snap)
+        self._advance_current_snapshot(snapshot_id)
+
+        if self.catalog and hasattr(self.catalog, "save_snapshot"):
+            self.catalog.save_snapshot(self.identifier, snap)
+        self._persist_metadata(set_properties=properties)
+        return snap
+
     def refresh_manifest(self, agent: str, author: str | None = None) -> int:
         """Refresh manifest statistics and create a new snapshot.
 
@@ -4119,9 +4107,6 @@ class SimpleDataset(Dataset):
                 for key in ("delete_file_path", "deleted_record_count"):
                     if ent.get(key):
                         dent[key] = ent.get(key)
-                # Likewise its vector-index sidecars: the data file is unchanged,
-                # so its index still describes it exactly.
-                dent = with_index_refs(dent, index_refs(ent))
             except Exception as exc:  # noqa: BLE001 - collected, then raised below
                 # Collect and keep going: a bad batch write or bucket issue
                 # usually affects many files at once, and surfacing them one
@@ -4164,7 +4149,6 @@ class SimpleDataset(Dataset):
             "total-files-size": total_size,
             "total-data-size": total_data_size,
             "total-records": total_records,
-            **index_totals(entries),
         }
 
         # sequence number
@@ -4213,247 +4197,6 @@ class SimpleDataset(Dataset):
             self.catalog.save_snapshot(self.identifier, snap)
         self._persist_metadata()
 
-        return snapshot_id
-
-    # ------------------------------------------------------------------
-    # Vector-index sidecar commits (catalog/vector_indexes.py)
-    # ------------------------------------------------------------------
-
-    def commit_vector_index_files(
-        self,
-        index_id: str,
-        files: dict[str, IndexFiles],
-        *,
-        author: str,
-        agent: str,
-        index_name: str | None = None,
-    ) -> int:
-        """Attach built sidecars to data files: one snapshot, operation `index-build`.
-
-        `index_name` names the index in the commit message, which readers see as the
-        snapshot's description; without it the name is looked up from the definition,
-        and the id stands in only if that fails.
-
-        `files` maps a data file path to its IndexFiles - both paths and the sizes the
-        builder wrote - written BEFORE this call. A missing or non-positive size is
-        refused: no index file is ever referenced without its recorded size (§5.3). A file's existing sidecars for this index are replaced; every
-        other column and every other index is carried unchanged. A data file that is no
-        longer in the current manifest is refused: the build was planned against a
-        snapshot that has since retired it, and must be re-planned.
-
-        Conditional on the parent like every commit, so a build that raced another commit
-        is refused (SnapshotRaceError) and leaves only orphans for the sweeps.
-        """
-        if not files:
-            raise ValueError("commit_vector_index_files needs at least one data file")
-        for path, f in files.items():
-            if type(f) is not IndexFiles:
-                raise ValueError(
-                    f"{self.identifier}: index files for {path} must be IndexFiles - both paths "
-                    "AND the sizes the builder wrote; an index file is never referenced "
-                    "without its recorded size."
-                )
-        files = {
-            path: index_files(
-                f.path,
-                file_bytes=f.file_bytes,
-                footer_bytes=f.footer_bytes,
-                logical_bytes=f.logical_bytes,
-            )
-            for path, f in files.items()
-        }
-        prev = self.snapshot(None)
-        if prev is None or not getattr(prev, "manifest_list", None):
-            raise ValueError(f"{self.identifier} has no current manifest to index")
-        entries = [dict(e) for e in self._parent_manifest_entries(prev)]
-        present = {e.get("file_path") for e in entries}
-        missing = sorted(set(files) - present)
-        if missing:
-            raise ValueError(
-                f"{self.identifier}: cannot attach index {index_id} to files that are not in "
-                f"the current snapshot (retired since the build was planned): {missing}"
-            )
-        updated = []
-        for entry in entries:
-            sidecars = files.get(entry.get("file_path"))
-            if sidecars is not None:
-                refs = index_refs(entry)
-                refs[index_id] = sidecars
-                entry = with_index_refs(entry, refs)
-            updated.append(entry)
-        return self._commit_manifest_rewrite(
-            updated,
-            prev,
-            operation="index-build",
-            author=author,
-            agent=agent,
-            message=self._index_build_message(index_id, index_name, len(files)),
-        )
-
-    def _index_build_message(self, index_id: str, index_name: str | None, count: int) -> str:
-        """`Indexed 1 file for vector index body_idx` - the commit message of an
-        index-build snapshot. It is shown to people as the latest commit's description,
-        so it names the index rather than its 32-hex id wherever the name can be found."""
-        if not index_name and self.catalog is not None:
-            try:
-                for definition in self.catalog.list_vector_indexes(self.identifier):
-                    if definition.get("index-id") == index_id:
-                        index_name = definition.get("name")
-                        break
-            except Exception:  # noqa: BLE001 - cosmetic: the message falls back to the id
-                index_name = None
-        return f"Indexed {count} file{'' if count == 1 else 's'} for vector index {index_name or index_id}"
-
-    def vector_index_coverage(self, snapshot_id: int | None = None) -> dict[str, frozenset]:
-        """{data file path: the index ids covering it} at a snapshot (the current one by
-        default) - what compaction groups its inputs by (§5.6: only files with the same
-        coverage are merged)."""
-        snap = self.snapshot(snapshot_id)
-        if snap is None or not getattr(snap, "manifest_list", None):
-            return {}
-        return {
-            e["file_path"]: frozenset(index_refs(e)) for e in self._parent_manifest_entries(snap)
-        }
-
-    def vector_index_files(
-        self, index_id: str, snapshot_id: int | None = None
-    ) -> dict[str, IndexFiles]:
-        """{data file path: IndexFiles} for one index at a snapshot (the current one by
-        default): the files it covers, with their index files and sizes - what a search
-        reads. A live file absent here is not covered yet."""
-        snap = self.snapshot(snapshot_id)
-        if snap is None or not getattr(snap, "manifest_list", None):
-            return {}
-        out = {}
-        for entry in self._parent_manifest_entries(snap):
-            refs = index_refs(entry)
-            if index_id in refs:
-                out[entry["file_path"]] = refs[index_id]
-        return out
-
-    def compaction_carry_inputs(self, files, snapshot_id: int) -> dict[str, tuple]:
-        """What carrying a compaction's vectors needs of each retired file, at the snapshot
-        the compaction read: `{path: ({index id: IndexFiles}, deleted ordinals)}`."""
-        snap = self.snapshot(snapshot_id)
-        if snap is None or not getattr(snap, "manifest_list", None):
-            raise ValueError(f"{self.identifier} has no snapshot {snapshot_id}")
-        wanted = set(files)
-        entries = [e for e in self._parent_manifest_entries(snap) if e.get("file_path") in wanted]
-        missing = sorted(wanted - {e.get("file_path") for e in entries})
-        if missing:
-            raise ValueError(f"{self.identifier}: snapshot {snapshot_id} holds no {missing}")
-        deletes = self.delete_vectors_for(entries)
-        return {
-            e["file_path"]: (index_refs(e), tuple(deletes.get(e["file_path"], ()))) for e in entries
-        }
-
-    def vector_index_build_plan(self, index_id: str) -> list[IndexBuildTask]:
-        """The live data files index `index_id` does not cover, in manifest order - the
-        work of one `REFRESH INDEX` (D-16). Empty when the index is up to date.
-
-        Each task carries the file's size, its deleted ordinals at the current snapshot and
-        a new path for its index file. Building and committing are the caller's: the
-        commit (`commit_vector_index_files`) refuses any file retired in the meantime."""
-        from .vector_indexes import vector_index_path
-
-        prev = self.snapshot(None)
-        if prev is None or not getattr(prev, "manifest_list", None):
-            return []
-        pending = [e for e in self._parent_manifest_entries(prev) if index_id not in index_refs(e)]
-        deletes = self.delete_vectors_for(pending)
-        tasks = []
-        for entry in pending:
-            path = entry["file_path"]
-            size = entry.get("file_size_in_bytes")
-            if type(size) is not int or size <= 0:
-                raise ValueError(f"{self.identifier}: manifest entry {path!r} has no file size")
-            tasks.append(
-                IndexBuildTask(
-                    data_file=path,
-                    data_bytes=size,
-                    deleted=tuple(deletes.get(path, ())),
-                    path=vector_index_path(self.metadata.location, index_id, path),
-                )
-            )
-        return tasks
-
-    def remove_vector_index_files(self, index_id: str, *, author: str) -> int | None:
-        """Detach every sidecar of one index: operation `index-drop`. Returns the new
-        snapshot id, or None when no current file references the index (nothing to
-        commit - a retried DROP INDEX lands here). Older snapshots keep their references,
-        so the files stay until those snapshots expire."""
-        prev = self.snapshot(None)
-        if prev is None or not getattr(prev, "manifest_list", None):
-            return None
-        entries = [dict(e) for e in self._parent_manifest_entries(prev)]
-        changed = False
-        updated = []
-        for entry in entries:
-            refs = index_refs(entry)
-            if index_id in refs:
-                del refs[index_id]
-                entry = with_index_refs(entry, refs)
-                changed = True
-            updated.append(entry)
-        if not changed:
-            return None
-        return self._commit_manifest_rewrite(
-            updated,
-            prev,
-            operation="index-drop",
-            author=author,
-            agent="drop-vector-index",
-            message=f"vector index {index_id} dropped",
-        )
-
-    def _commit_manifest_rewrite(
-        self, entries: list[dict], prev, *, operation: str, author: str, agent: str, message: str
-    ) -> int:
-        """Commit a manifest that changes no data files - only per-file metadata.
-
-        Adds and deletes nothing, so the summary's added/deleted counters are zero and the
-        totals are derived from the entries; reads nothing, so the provenance receipt is
-        empty and `sources` is untouched."""
-        if not author:
-            raise ValueError(f"author must be provided for an {operation} commit")
-        snapshot_id = self._allocate_snapshot_id()
-        manifest_path = self.catalog.write_parquet_manifest(
-            snapshot_id, entries, self.metadata.location
-        )
-        summary = {
-            "added-data-files": 0,
-            "added-files-size": 0,
-            "added-data-size": 0,
-            "added-records": 0,
-            "deleted-data-files": 0,
-            "deleted-files-size": 0,
-            "deleted-data-size": 0,
-            "deleted-records": 0,
-            **self._totals_from_entries(entries),
-            "agent-committer": {
-                "timestamp": int(time.time() * 1000),
-                "action": operation,
-                "agent": agent,
-            },
-        }
-        snap = Snapshot(
-            snapshot_id=snapshot_id,
-            timestamp_ms=int(time.time() * 1000),
-            author=author,
-            sequence_number=self._next_sequence_number(),
-            user_created=False,
-            operation_type=operation,
-            parent_snapshot_id=self.metadata.current_snapshot_id,
-            manifest_list=manifest_path,
-            schema_id=self.metadata.current_schema_id,
-            commit_message=message,
-            summary=summary,
-        )
-        self._stamp_provenance(snap, [], None)
-        self.metadata.snapshots.append(snap)
-        self._advance_current_snapshot(snapshot_id)
-        self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
         return snapshot_id
 
     def truncate(
@@ -4564,7 +4307,6 @@ class SimpleDataset(Dataset):
             "total-files-size": 0,
             "total-data-size": 0,
             "total-records": 0,
-            **index_totals([]),
         }
 
         # Sequence number

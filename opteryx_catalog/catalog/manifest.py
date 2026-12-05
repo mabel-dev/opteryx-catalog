@@ -102,7 +102,7 @@ class ParquetManifestEntry:
     distinct_counts: list[int] = field(default_factory=list)
     # How many row groups the data file holds - from its footer, or counted as they are
     # written. None on entries built before this existed: readers treat that as
-    # unknown, never as zero (the engine's vector index cost model estimates it then).
+    # unknown, never as zero.
     row_group_count: int | None = None
 
     def to_dict(self) -> dict:
@@ -1313,8 +1313,6 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
     from rugo.parquet import write_parquet
 
     from ..iops.fileio import WRITE_PARQUET_OPTIONS
-    from .vector_indexes import index_refs
-    from .vector_indexes import with_index_refs
 
     # Explicit dtype per column (especially the nested-list stats
     # columns) so rugo's writer gets a consistent shape regardless of
@@ -1381,16 +1379,6 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         # How many row groups the data file holds. NULL - including on every
         # manifest written before this column existed - is UNKNOWN, never zero.
         "row_group_count": "INTEGER",
-        # Vector-index sidecars of this data file, as five parallel arrays
-        # ordered by index id (catalog/vector_indexes.py): the path, then the
-        # sizes the builder wrote (the file, its footer, and logical = billed).
-        # Empty - including on every manifest written before these columns
-        # existed - means "not indexed": the engine searches that file exactly.
-        "vidx_ids": "ARRAY",
-        "vidx_paths": "ARRAY",
-        "vidx_bytes": "ARRAY",
-        "vidx_footer_bytes": "ARRAY",
-        "vidx_logical_bytes": "ARRAY",
     }
 
     # Normalize entries to match the column set above:
@@ -1434,8 +1422,6 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         e.setdefault("delete_file_path", None)
         # Unknown stays NULL (never 0): see the column above.
         e.setdefault("row_group_count", None)
-        # Cells read back as tuples; the writer takes lists. Validated parallel.
-        e.update(with_index_refs(e, index_refs(e)))
 
         # min/max values are stored as compressed int64 values
         mv = e.get("min_values") or []
@@ -1529,11 +1515,6 @@ _ARRAY_COLUMN_SHAPES = {
     "element_max_values": (False, 1),
     "element_min_k_hashes": (False, 2),
     "distinct_counts": (False, 1),
-    "vidx_ids": (True, 1),
-    "vidx_paths": (True, 1),
-    "vidx_bytes": (False, 1),
-    "vidx_footer_bytes": (False, 1),
-    "vidx_logical_bytes": (False, 1),
 }
 
 
@@ -1546,11 +1527,6 @@ _SUMMARY_COLUMNS = (
     "record_count",
     "file_size_in_bytes",
     "uncompressed_size_in_bytes",
-    "vidx_ids",
-    "vidx_paths",
-    "vidx_bytes",
-    "vidx_footer_bytes",
-    "vidx_logical_bytes",
 )
 
 
@@ -1562,7 +1538,7 @@ def _read_projected_rows(data: bytes, columns) -> list[dict]:
         for morsel in reader:
             for name in columns:
                 col = morsel.column(name).to_pylist()
-                # Frozen like read_manifest_columns' cells, which index_refs expects.
+                # Frozen like read_manifest_columns' cells.
                 values.setdefault(name, []).extend(
                     tuple(c) if isinstance(c, list) else c for c in col
                 )

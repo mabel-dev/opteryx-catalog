@@ -64,11 +64,9 @@ def create_parquet_only_tables(count: int = 2) -> list:
         # Add an example sort order to the table metadata and persist it so
         # we can inspect `sort-orders` in Firestore.
         try:
-            tbl.metadata.sort_orders = [
-                {"order-id": 1, "fields": [{"name": "id", "direction": "asc"}]}
-            ]
-            if hasattr(catalog, "save_dataset_metadata"):
-                catalog.save_dataset_metadata(f"{collection}.{table_name}", tbl.metadata)
+            # Through the field-level setter: a commit no longer writes
+            # `sort-orders` from a loaded copy (_COMMIT_CARRIED_DATASET_KEYS).
+            catalog.update_dataset_sort_order(f"{collection}.{table_name}", ["id"], author=author)
         except Exception:
             pass
 

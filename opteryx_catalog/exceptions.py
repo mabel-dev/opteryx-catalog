@@ -199,20 +199,8 @@ class ListenerNotFound(ListenerError):
     """
 
 
-class VectorIndexError(CatalogError):
-    """Base for vector-index failures (docs/VECTOR_INDEX_DESIGN.md in opteryx-core)."""
-
-
-class VectorIndexNotFound(KeyError, VectorIndexError):
-    pass
-
-
-class VectorIndexAlreadyExists(VectorIndexError):
-    """An index of that name already exists on the dataset."""
-
-
 class MaintenanceLeaseError(CatalogError):
-    """Base for maintenance-lease failures (VECTOR_INDEX_DESIGN §5.7 in opteryx-core)."""
+    """Base for maintenance-lease failures (catalog/maintenance_lease.py)."""
 
 
 class MaintenanceLeaseHeld(MaintenanceLeaseError):

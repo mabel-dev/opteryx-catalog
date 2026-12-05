@@ -184,7 +184,6 @@ def _catalog(*, dataset=None, extra=None):
         "location": LOCATION,
         "locked-by": None,
         "properties": {"k": "v"},
-        "vector-indexes": {"idx": {"name": "idx", "index-id": "a" * 32}},
         "current-snapshot-id": 2,
         **(dataset or {}),
     }
@@ -246,7 +245,6 @@ def test_the_dataset_document_moves_under_the_new_name_keeping_its_location():
     assert moved["location"] == LOCATION
     # Everything else on the document rides along unchanged.
     assert moved["properties"] == {"k": "v"}
-    assert moved["vector-indexes"] == {"idx": {"name": "idx", "index-id": "a" * 32}}
     assert moved["current-snapshot-id"] == 2
     assert OLD not in client.docs
 

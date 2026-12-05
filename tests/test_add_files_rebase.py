@@ -97,7 +97,7 @@ def _dataset_with_one_file():
 
 @pytest.mark.parametrize(
     "operation",
-    ["append", "add-files", "compact", "statistics-refresh", "index-build", "index-drop"],
+    ["append", "add-files", "compact", "statistics-refresh"],
 )
 def test_an_append_rebases_over_a_commit_that_adds_or_changes_no_rows(operation):
     ds, catalog, mapping = _dataset_with_one_file()

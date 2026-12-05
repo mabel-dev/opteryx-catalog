@@ -45,12 +45,6 @@ from .catalog.metadata import snapshot_is_tombstoned
 from .catalog.metastore import Metastore
 from .catalog.orphan_quarantine import MAINTENANCE_SUBCOLLECTION
 from .catalog.ownership import is_own_path
-from .catalog.vector_indexes import BUILD_MODES
-from .catalog.vector_indexes import VECTOR_INDEXES_FIELD
-from .catalog.vector_indexes import index_refs
-from .catalog.vector_indexes import new_index_definition
-from .catalog.vector_indexes import normalize_index_name
-from .catalog.vector_indexes import with_index_refs
 from .catalog.view import View as CatalogView
 from .clients import shared_firestore_client
 from .clients import shared_storage_client
@@ -83,8 +77,6 @@ from .exceptions import TagNotFound
 from .exceptions import TaskAlreadyExists
 from .exceptions import TaskNotFound
 from .exceptions import TriggerNotFound
-from .exceptions import VectorIndexAlreadyExists
-from .exceptions import VectorIndexNotFound
 from .exceptions import ViewAlreadyExists
 from .exceptions import ViewNotFound
 from .exceptions import WorkspaceDeletionProtected
@@ -778,6 +770,32 @@ def _parse_stored_type(declared: Any) -> tuple:
     return (name, None, None, None)
 
 
+# The `purpose` type of a column that holds an embedding of another column
+# (opteryx-core docs/RAG_EMBEDDING_COLUMN_DESIGN.md). The engine leaves such a
+# column out of `SELECT *` because of this purpose; the catalog stores no
+# separate visibility flag.
+VECTOR_INDEX_PURPOSE = "vector_index"
+
+# The two dataset properties `declare_embedding_column` sets alongside the
+# column; `unset_dataset_property` refuses them while that column exists.
+_EMBEDDING_PROPERTIES = frozenset({"embedding_column", "embedding_identity"})
+
+
+def _vector_dimension(type_name: str) -> int | None:
+    """n for a stored ``VECTOR(n)`` - the spelling ``str(ColumnType)`` writes and
+    opteryx-core's ``parse_column_type`` reads back - else None. Bare
+    ``VECTOR`` (what a Morsel-derived schema stores, having no dimension to
+    write) is None: it does not say how wide the vector is."""
+    name = str(type_name).strip()
+    if not (name.upper().startswith("VECTOR(") and name.endswith(")")):
+        return None
+    try:
+        n = int(name[name.index("(") + 1 : -1].strip())
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
 def _expand_column_type(column: dict) -> dict:
     """Resolve a ``column_type`` key into the stored ``type``/``element-type``/
     ``precision``/``scale`` quartet.
@@ -883,9 +901,6 @@ _SNAPSHOT_SUMMARY_KEYS = (
     "total-data-files",
     "total-files-size",
     "total-records",
-    "total-index-files",
-    "total-index-size",
-    "total-index-data-size",
 )
 
 
@@ -987,14 +1002,78 @@ def _require_parquet_engine() -> None:
         raise ImportError(f"{_PARQUET_ENGINE_HELP}\n\nImport failed with: {err!r}") from err
 
 
-def _carry_vector_indexes(stored_doc, document: dict) -> dict:
-    """`document` with the vector index definitions the stored dataset document holds
-    (read in the writer's own transaction) - a whole-document write must never drop or
-    roll back a definition (catalog/vector_indexes.py)."""
-    stored = (stored_doc.to_dict() or {}).get(VECTOR_INDEXES_FIELD) if stored_doc.exists else None
-    if not stored:
+# Dataset-document keys a commit does NOT own: other methods write them, and the
+# commit's whole-document `set()` must hand back what it read, in the same
+# transaction, rather than erase them. `_dataset_document` is built from a
+# DatasetMetadata loaded earlier, and these are not (or not reliably) on it:
+#
+#   next-field-id   - the never-reuse counter for field ids, advanced by
+#                     `create_dataset` and schema evolution. Erasing it made the
+#                     next schema change fall back to "highest id + 1", which
+#                     hands a dropped highest-id column's id to a new column -
+#                     and manifest statistics are keyed by field id.
+#   locked-by,      - the dataset lock. A commit erased it, silently unlocking
+#   locked-at-ms      a dataset two people had agreed not to change.
+#
+#   sort-orders,      - owned by their field-level setters,
+#   maintenance-policy  `update_dataset_sort_order` and
+#                       `update_dataset_maintenance_policy`. Written from the
+#                       committer's loaded copy, a setter call that landed
+#                       between that load and the commit was silently reverted.
+#                       `_dataset_document` no longer writes them; creation
+#                       writes them explicitly (`create_dataset`,
+#                       `create_dataset_with_files`).
+#
+#   properties        - `set_dataset_property` (and schema evolution's
+#                       `properties.<name>` updates). A commit that means to
+#                       set keys passes them as `set_properties`, and they are
+#                       merged onto the STORED map inside the transaction
+#                       (`_carry_unowned_keys`) - never the loaded copy.
+#   description,      - `update_dataset_description`.
+#   describer
+#   suspended-at-ms,  - `set_materialized_view_suspended`.
+#   suspended-by
+#
+# A key in this list is carried ONLY when the commit's document does not set it
+# itself; `next-field-id` is the exception that takes the larger of the two, so
+# a writer can advance the counter but never move it back.
+_COMMIT_CARRIED_DATASET_KEYS = (
+    "next-field-id",
+    "locked-by",
+    "locked-at-ms",
+    "sort-orders",
+    "maintenance-policy",
+    "properties",
+    "description",
+    "describer",
+    "suspended-at-ms",
+    "suspended-by",
+)
+
+
+def _carry_unowned_keys(stored_doc, document: dict, set_properties: dict | None = None) -> dict:
+    """`document` plus the `_COMMIT_CARRIED_DATASET_KEYS` from `stored_doc`, the
+    copy read in the same transaction as the write.
+
+    `set_properties` are the property keys THIS commit sets on purpose
+    (`SimpleDataset.commit_schema_only`): merged on top of the stored map, so a
+    key another writer set since this commit loaded the dataset survives."""
+    if not stored_doc.exists:
         return document
-    return {**document, VECTOR_INDEXES_FIELD: stored}
+    stored = stored_doc.to_dict() or {}
+    carried = dict(document)
+    if set_properties:
+        carried["properties"] = {**(stored.get("properties") or {}), **set_properties}
+    for key in _COMMIT_CARRIED_DATASET_KEYS:
+        if key not in stored:
+            continue
+        if key not in carried:
+            carried[key] = stored[key]
+        elif key == "next-field-id":
+            ours, theirs = carried[key], stored[key]
+            if isinstance(ours, int) and isinstance(theirs, int):
+                carried[key] = max(ours, theirs)
+    return carried
 
 
 def _refuse_resurrection(stored_doc, document: dict) -> None:
@@ -1559,7 +1638,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 "format-version": metadata.format_version,
                 "timestamp-ms": now_ms,
                 "author": author,
+                "description": None,
+                "describer": None,
+                "suspended-at-ms": None,
+                "suspended-by": None,
                 "maintenance-policy": metadata.maintenance_policy,
+                "sort-orders": metadata.sort_orders,
                 "annotations": metadata.annotations,
                 "refresh-frequency-mins": None,
                 "next-field-id": metadata.next_field_id,
@@ -1734,6 +1818,13 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         document = self._dataset_document(collection, dataset_name, metadata)
         # Creation-only fields `create_dataset` writes and a commit carries forward.
+        document["properties"] = metadata.properties
+        document["description"] = metadata.description
+        document["describer"] = metadata.describer
+        document["suspended-at-ms"] = metadata.suspended_at_ms
+        document["suspended-by"] = metadata.suspended_by
+        document["maintenance-policy"] = metadata.maintenance_policy
+        document["sort-orders"] = metadata.sort_orders
         document["next-field-id"] = metadata.next_field_id
         document["locked-by"] = None
         document["locked-at-ms"] = None
@@ -2052,11 +2143,6 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         stored_maintenance_policy = data.get("maintenance-policy")
         if stored_maintenance_policy:
             metadata.maintenance_policy = stored_maintenance_policy
-        # Vector index definitions ride on the document (see vector_indexes.py), so the
-        # engine plans an index search from this load with no read of its own.
-        metadata.vector_indexes = sorted(
-            (data.get(VECTOR_INDEXES_FIELD) or {}).values(), key=lambda index: index["name"]
-        )
         # Absent on plain datasets; "materialized_view" on an MV's backing
         # table. Read back so callers can distinguish the two from a dataset
         # they already hold, without a second catalog round trip - and, with
@@ -7496,18 +7582,6 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 sidecar_target = f"{location}/deletes/{sidecar.rsplit('/', 1)[-1]}"
                 self._copy_object(sidecar, sidecar_target)
                 row[DELETE_FILE_PATH_KEY] = sidecar_target
-            # Its vector-index sidecars too. Index definitions are NOT copied by a
-            # fork, so these are kept only as files; the fork re-defines indexes.
-            # A copy is byte-identical, so the recorded sizes carry unchanged.
-            copied_refs = {}
-            for index_id, files in index_refs(row).items():
-                if is_own_path(location, files.path):
-                    copied_refs[index_id] = files
-                    continue
-                target = f"{location}/index/{index_id}/{files.path.rsplit('/', 1)[-1]}"
-                self._copy_object(files.path, target)
-                copied_refs[index_id] = files._replace(path=target)
-            row = with_index_refs(row, copied_refs)
             rewritten.append(row)
             copied += 1
 
@@ -7675,10 +7749,6 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             # cost. The physical size is carried alongside, never as the answer.
             record["pinned-bytes"] = _as_int(summary.get("total-data-size")) or 0
             record["pinned-bytes-on-disk"] = _as_int(summary.get("total-files-size")) or 0
-            # Index files are pinned with the snapshot too, reported apart from data
-            # exactly as the summary and the bill keep them (VECTOR_INDEX_DESIGN §5.5).
-            record["pinned-index-bytes"] = _as_int(summary.get("total-index-data-size")) or 0
-            record["pinned-index-bytes-on-disk"] = _as_int(summary.get("total-index-size")) or 0
             return record
 
         record = _create(self.firestore_client.transaction())
@@ -7694,8 +7764,6 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             snapshot_id=snapshot_id,
             pinned_bytes=record["pinned-bytes"],
             pinned_bytes_on_disk=record["pinned-bytes-on-disk"],
-            pinned_index_bytes=record["pinned-index-bytes"],
-            pinned_index_bytes_on_disk=record["pinned-index-bytes-on-disk"],
         )
         return record
 
@@ -7760,180 +7828,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         return sorted(tags, key=lambda tag: tag["name"])
 
     # ------------------------------------------------------------------
-    # Vector indexes (catalog/vector_indexes.py)
-    # ------------------------------------------------------------------
-
-    def _index_definitions(self, collection: str, dataset_name: str, transaction=None) -> dict:
-        """The dataset document's {name: definition} map; DatasetNotFound when there is
-        no such dataset."""
-        doc = self._dataset_doc_ref(collection, dataset_name).get(transaction=transaction)
-        if not doc.exists:
-            raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
-        return dict((doc.to_dict() or {}).get(VECTOR_INDEXES_FIELD) or {})
-
-    def create_vector_index(
-        self,
-        dataset_identifier: str,
-        name: str,
-        column: str,
-        *,
-        embedding_identity: str,
-        dimensions: int,
-        author: str,
-        method: str = "ivf",
-        metric: str = "cosine",
-        build: str | None = None,
-        clusters: int = 0,
-    ) -> dict:
-        """Define a vector index on a dataset. Builds nothing: sidecars arrive through
-        `commit_vector_index_files` (sync builds at write, async ones in maintenance).
-
-        The existence check and the create are ONE transaction, so two concurrent
-        CREATE INDEX of the same name cannot both succeed."""
-        record = new_index_definition(
-            name=name,
-            column=column,
-            method=method,
-            metric=metric,
-            build=build,
-            clusters=clusters,
-            embedding_identity=embedding_identity,
-            dimensions=dimensions,
-            author=author,
-            created_at_ms=int(time.time() * 1000),
-        )
-        collection, dataset_name = self._local_parts(dataset_identifier)
-        dataset_ref = self._dataset_doc_ref(collection, dataset_name)
-        qualified = f"{collection}.{dataset_name}"
-
-        @firestore.transactional
-        def _create(transaction) -> None:
-            definitions = self._index_definitions(collection, dataset_name, transaction)
-            if record["name"] in definitions:
-                raise VectorIndexAlreadyExists(
-                    f"Index {record['name']} already exists on {qualified}. Drop it first to "
-                    "redefine it."
-                )
-            definitions[record["name"]] = record
-            transaction.update(dataset_ref, {VECTOR_INDEXES_FIELD: definitions})
-
-        _create(self.firestore_client.transaction())
-        emit_audit(
-            "create_vector_index",
-            resource_type=ResourceType.DATASET,
-            workspace=self.workspace,
-            collection=collection,
-            resource=dataset_name,
-            author=author,
-            index=record["name"],
-            index_id=record["index-id"],
-            column=column,
-            build=record["build"],
-        )
-        # An async index covers none of the dataset's existing files: fire its REFRESH
-        # (D-16). Never raises - a failed fire is alerted, and a hand-run REFRESH INDEX
-        # or the next commit's fire catches up. A sync index was built by the CREATE.
-        if record["build"] == "async":
-            from .trigger_firing import fire_index_refreshes
-
-            fire_index_refreshes(
-                self, f"{collection}.{dataset_name}", author=author, only=record["name"]
-            )
-        return dict(record)
-
-    def get_vector_index(self, dataset_identifier: str, name: str) -> dict:
-        collection, dataset_name = self._local_parts(dataset_identifier)
-        index_name = normalize_index_name(name)
-        definition = self._index_definitions(collection, dataset_name).get(index_name)
-        if definition is None:
-            raise VectorIndexNotFound(
-                f"Index not found: {index_name} on {collection}.{dataset_name}"
-            )
-        return dict(definition)
-
-    def list_vector_indexes(self, dataset_identifier: str) -> list[dict]:
-        """Every index defined on a dataset, ordered by name: one read of the dataset
-        document. (A query has them already, on the dataset it loaded.)"""
-        collection, dataset_name = self._local_parts(dataset_identifier)
-        indexes = self._index_definitions(collection, dataset_name).values()
-        return sorted(indexes, key=lambda index: index["name"])
-
-    def alter_vector_index(
-        self, dataset_identifier: str, name: str, *, build: str, author: str
-    ) -> dict:
-        """Change an index's build mode (ruled 2026-10-02). Applies from the next commit:
-        files written while the index was async stay unindexed until a maintenance build."""
-        if not author:
-            raise ValueError("author must be provided when altering an index")
-        if build not in BUILD_MODES:
-            raise ValueError(f"Unknown build mode '{build}'; supported: {sorted(BUILD_MODES)}.")
-        collection, dataset_name = self._local_parts(dataset_identifier)
-        index_name = normalize_index_name(name)
-        dataset_ref = self._dataset_doc_ref(collection, dataset_name)
-        qualified = f"{collection}.{dataset_name}"
-
-        @firestore.transactional
-        def _alter(transaction) -> dict:
-            definitions = self._index_definitions(collection, dataset_name, transaction)
-            if index_name not in definitions:
-                raise VectorIndexNotFound(f"Index not found: {index_name} on {qualified}")
-            record = dict(definitions[index_name])
-            record["build"] = build
-            definitions[index_name] = record
-            transaction.update(dataset_ref, {VECTOR_INDEXES_FIELD: definitions})
-            return record
-
-        record = _alter(self.firestore_client.transaction())
-        emit_audit(
-            "alter_vector_index",
-            resource_type=ResourceType.DATASET,
-            workspace=self.workspace,
-            collection=collection,
-            resource=dataset_name,
-            author=author,
-            index=index_name,
-            index_id=record["index-id"],
-            build=build,
-        )
-        return dict(record)
-
-    def drop_vector_index(self, dataset_identifier: str, name: str, *, author: str) -> None:
-        """Remove an index: first a commit that drops its sidecar references from the
-        manifest (older snapshots keep theirs until expiry, so time travel still works),
-        then the definition. In that order, a failure between the two leaves an index
-        with no files - which a retried DROP completes - never files with no index."""
-        if not author:
-            raise ValueError("author must be provided when dropping an index")
-        record = self.get_vector_index(dataset_identifier, name)
-        collection, dataset_name = self._local_parts(dataset_identifier)
-        dataset = self.load_dataset(f"{collection}.{dataset_name}")
-        dataset.remove_vector_index_files(record["index-id"], author=author)
-        from google.cloud import firestore
-
-        dataset_ref = self._dataset_doc_ref(collection, dataset_name)
-
-        @firestore.transactional
-        def _drop(transaction) -> None:
-            definitions = self._index_definitions(collection, dataset_name, transaction)
-            # The same index (by id): a concurrent DROP + CREATE of the name is left alone.
-            if definitions.get(record["name"], {}).get("index-id") == record["index-id"]:
-                del definitions[record["name"]]
-                transaction.update(dataset_ref, {VECTOR_INDEXES_FIELD: definitions})
-
-        _drop(self.firestore_client.transaction())
-        emit_audit(
-            "drop_vector_index",
-            resource_type=ResourceType.DATASET,
-            workspace=self.workspace,
-            collection=collection,
-            resource=dataset_name,
-            author=author,
-            index=record["name"],
-            index_id=record["index-id"],
-        )
-
-    # ------------------------------------------------------------------
-    # Maintenance lease (catalog/maintenance_lease.py, VECTOR_INDEX_DESIGN §5.7)
+    # Maintenance lease (catalog/maintenance_lease.py)
     # ------------------------------------------------------------------
 
     def _lease_ref(self, collection: str, dataset_name: str):
@@ -9047,6 +8942,83 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             columns=columns,
         )
 
+    def update_dataset_maintenance_policy(
+        self,
+        identifier: str | tuple,
+        policy: dict,
+        author: str | None = None,
+    ) -> dict:
+        """Set keys of a dataset's ``maintenance-policy`` - the sibling of
+        ``update_dataset_sort_order``.
+
+        MERGES ``policy`` into the stored block: keys it names are replaced, every
+        other key is kept. A caller setting ``retained-snapshot-age-days`` does not
+        have to know, or re-send, the rest. A dataset with no stored block merges
+        into the default every reader already sees for it
+        (``DatasetMetadata.maintenance_policy``), so setting one key does not make
+        the others disappear. A value of None is stored as None - it is a real
+        setting (``retained-snapshot-age-days: None`` keeps only the current
+        snapshot), not a request to remove the key.
+
+        Only the ``maintenance-policy`` field is written, read and updated in one
+        Firestore transaction - never the whole document, which would put back a
+        stale snapshot pointer, schema pointer or properties over a concurrent
+        commit.
+
+        Args:
+            identifier: Dataset identifier in format 'collection.dataset_name'
+            policy: The keys to set, e.g. ``{"retained-snapshot-age-days": 30}``.
+                Must be a non-empty dict with string keys.
+            author: The identity making the change - None when unauthenticated,
+                never substituted (see audit.emit_audit).
+
+        Returns:
+            The maintenance policy as stored after the update.
+
+        Raises:
+            DatasetNotFound: If the dataset does not exist.
+            ValueError: If ``policy`` is empty, not a dict, or has a non-string key.
+        """
+        from google.cloud import firestore
+
+        if not isinstance(policy, dict) or not policy:
+            raise ValueError("policy must be a non-empty dict of maintenance-policy keys")
+        if not all(isinstance(key, str) and key for key in policy):
+            raise ValueError("maintenance-policy keys must be non-empty strings")
+
+        if isinstance(identifier, (tuple, list)):
+            collection, dataset_name = identifier[0], identifier[1]
+        else:
+            collection, dataset_name = identifier.split(".")
+
+        doc_ref = self._dataset_doc_ref(collection, dataset_name)
+        default_policy = DatasetMetadata.__dataclass_fields__["maintenance_policy"].default_factory
+
+        @firestore.transactional
+        def _merge(transaction) -> dict:
+            doc = doc_ref.get(transaction=transaction)
+            if not doc.exists:
+                raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
+            # The same fallback `load_dataset` applies: an absent or empty block
+            # reads as the default.
+            stored = (doc.to_dict() or {}).get("maintenance-policy") or default_policy()
+            merged = {**stored, **policy}
+            transaction.update(doc_ref, {"maintenance-policy": merged})
+            return merged
+
+        merged = _merge(self.firestore_client.transaction())
+
+        emit_audit(
+            "update_maintenance_policy",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            policy=policy,
+        )
+        return merged
+
     def set_dataset_property(
         self,
         identifier: str | tuple,
@@ -9083,6 +9055,94 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             property=name,
             value=value,
         )
+
+    def unset_dataset_property(
+        self,
+        identifier: str | tuple,
+        name: str,
+        author: str | None = None,
+    ) -> bool:
+        """Remove one entry of the dataset's ``properties`` map
+        (``ALTER TABLE ... UNSET TBLPROPERTIES``) - the sibling of
+        `set_dataset_property`.
+
+        The key is DELETED (``DELETE_FIELD`` on ``properties.<name>``), not set to
+        null, and only that key is written: never the whole document. A commit
+        that loaded the dataset before this cannot bring the key back - commits
+        carry the stored properties rather than writing their loaded copy
+        (`_COMMIT_CARRIED_DATASET_KEYS`).
+
+        Unsetting a key that is not set is a no-op that writes and audits
+        nothing, and returns False; the caller decides whether that is an error
+        (``UNSET TBLPROPERTIES IF EXISTS`` wants it not to be).
+
+        ``embedding_column`` and ``embedding_identity`` are refused while the
+        dataset has a vector_index column: the column would be left describing
+        nothing, or with no embedder pinned, and every later write would fill it
+        under an identity nobody declared. Drop the embedding column first.
+
+        Returns:
+            True if the key was set and has been removed, False if it was not set.
+
+        Raises:
+            DatasetNotFound: If the dataset does not exist.
+            ValueError: If the key is one of the embedding properties and the
+                dataset still has an embedding column.
+        """
+        from google.cloud import firestore
+
+        if isinstance(identifier, (tuple, list)):
+            collection, dataset_name = identifier[0], identifier[1]
+        else:
+            collection, dataset_name = identifier.split(".")
+
+        doc_ref = self._dataset_doc_ref(collection, dataset_name)
+
+        # Read, check and delete in ONE transaction, so a column declared
+        # between the check and the delete cannot be left without its identity.
+        @firestore.transactional
+        def _unset(transaction) -> bool:
+            doc = doc_ref.get(transaction=transaction)
+            if not doc.exists:
+                raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
+            data = doc.to_dict() or {}
+            if name not in (data.get("properties") or {}):
+                return False
+            if name in _EMBEDDING_PROPERTIES:
+                schema_id = data.get("current-schema-id")
+                columns = []
+                if schema_id:
+                    schema_doc = (
+                        doc_ref.collection("schemas")
+                        .document(str(schema_id))
+                        .get(transaction=transaction)
+                    )
+                    columns = (
+                        (schema_doc.to_dict() or {}).get("columns", []) if schema_doc.exists else []
+                    )
+                for column in columns:
+                    purpose = column.get("purpose") or {}
+                    if purpose.get("type") == VECTOR_INDEX_PURPOSE:
+                        raise ValueError(
+                            f"cannot unset {name} on {collection}.{dataset_name}: its "
+                            f"embedding column '{column.get('name')}' still depends on "
+                            "it. Drop the embedding column first."
+                        )
+            transaction.update(doc_ref, {f"properties.{name}": firestore.DELETE_FIELD})
+            return True
+
+        removed = _unset(self.firestore_client.transaction())
+        if removed:
+            emit_audit(
+                "unset_property",
+                resource_type=ResourceType.DATASET,
+                workspace=self.workspace,
+                collection=collection,
+                resource=dataset_name,
+                author=author,
+                property=name,
+            )
+        return removed
 
     def alter_dataset_schema(
         self,
@@ -9143,6 +9203,55 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         else:
             collection, dataset_name = identifier.split(".")
 
+        sid, _, _ = self._evolve_schema(
+            collection,
+            dataset_name,
+            add=add,
+            drop=drop,
+            rename=rename,
+            retype=retype,
+            author=author,
+        )
+
+        emit_audit(
+            "alter_schema",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            added=[c.get("name") for c in add],
+            dropped=drop,
+            renamed=rename,
+            retyped=sorted(retype),
+        )
+        return sid
+
+    def _evolve_schema(
+        self,
+        collection: str,
+        dataset_name: str,
+        add: list[dict],
+        drop: list[str],
+        rename: dict,
+        retype: dict,
+        author: str | None,
+        properties: dict | None = None,
+        check=None,
+        publish: bool = True,
+    ) -> tuple[str, str, int]:
+        """The body of `alter_dataset_schema`, shared with `declare_embedding_column`.
+
+        Returns ``(new schema id, the schema id it evolved from, next field id)``.
+
+        `properties`, when given, are set in the SAME document update that moves
+        `current-schema-id`, so a reader never sees the new schema without them
+        or them without it. `check(columns)`, when given, sees the current stored
+        columns before anything is written and raises to refuse.
+
+        `publish=False` writes the new schema document and stops there: nothing
+        points at it yet, and the caller publishes it (with a snapshot).
+        """
         doc_ref = self._dataset_doc_ref(collection, dataset_name)
         doc = doc_ref.get()
         if not doc.exists:
@@ -9160,6 +9269,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             )
         columns = list((schema_doc.to_dict() or {}).get("columns", []))
         by_name = {c.get("name") for c in columns}
+        if check is not None:
+            check(columns)
 
         # Every name is checked against the CURRENT schema before anything is
         # written. A partially-applied schema edit is not a state to reach: the
@@ -9223,19 +9334,145 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             new_columns.append(evolved)
 
         sid = self._write_schema_columns(collection, dataset_name, new_columns, author)
-        doc_ref.update({"current-schema-id": sid, "next-field-id": next_field_id})
+        if publish:
+            update = {"current-schema-id": sid, "next-field-id": next_field_id}
+            # Dotted field paths: Firestore sets those map entries and leaves the
+            # rest of `properties` as it is (as set_dataset_property does).
+            for name, value in (properties or {}).items():
+                update[f"properties.{name}"] = value
+            doc_ref.update(update)
+        return sid, current_schema_id, next_field_id
+
+    def declare_embedding_column(
+        self,
+        identifier: str | tuple,
+        source_column: str,
+        column_name: str,
+        column_type: Any,
+        identity: str,
+        author: str | None = None,
+    ) -> str:
+        """Declare the embedding column of a dataset
+        (``ALTER TABLE ... SET TBLPROPERTIES ('embedding_column' = ...)``).
+
+        Appends ONE nullable column, `column_name`, of `column_type` - which must
+        be a VECTOR(n), given as an Opteryx ``ColumnType`` or already in the
+        stored spelling ``"VECTOR(n)"`` - with purpose
+        ``{"type": "vector_index", "describes": source_column}``, and sets the
+        properties ``embedding_column`` = `source_column` and
+        ``embedding_identity`` = `identity`.
+
+        Schema only: no data file and no manifest is written. The schema is
+        published by a snapshot over the same manifest (operation ``schema``,
+        `SimpleDataset.commit_schema_only`), whose one conditional document
+        write also moves `current-schema-id` and sets the properties - readers
+        resolve columns from the head snapshot's schema, so without it the
+        column would not exist until the next write. A dataset with no snapshot
+        yet takes the schema pointer and properties by a plain update. Files
+        written before this have no such column and read it as NULL.
+
+        Returns:
+            The new schema id.
+
+        Raises:
+            DatasetNotFound: If the dataset does not exist.
+            ValueError: If `column_type` is not a VECTOR(n); if `source_column`
+                is not a column of the dataset; if the dataset already has a
+                vector_index column, or a column called `column_name`.
+            SnapshotRaceError: If the schema or the head snapshot moved while
+                this was being declared; nothing was published.
+        """
+        if isinstance(column_type, str):
+            type_name = column_type.strip()
+        else:
+            type_name = _core_type_to_stored(column_type)[0]
+        if _vector_dimension(type_name) is None:
+            raise ValueError(f"an embedding column must be a VECTOR(n); got {type_name!r}")
+        if not identity:
+            raise ValueError("an embedding column needs the embedder identity it is pinned to")
+
+        if isinstance(identifier, (tuple, list)):
+            collection, dataset_name = identifier[0], identifier[1]
+        else:
+            collection, dataset_name = identifier.split(".")
+
+        def _refuse(columns: list) -> None:
+            names = {c.get("name") for c in columns}
+            if source_column not in names:
+                raise ValueError(
+                    f"{collection}.{dataset_name} has no column named '{source_column}' to embed"
+                )
+            for c in columns:
+                purpose = c.get("purpose") or {}
+                if purpose.get("type") == VECTOR_INDEX_PURPOSE:
+                    raise ValueError(
+                        f"{collection}.{dataset_name} already has an embedding column, "
+                        f"'{c.get('name')}' (describing '{purpose.get('describes')}')"
+                    )
+            if column_name in names:
+                raise ValueError(
+                    f"cannot declare {column_name} on {collection}.{dataset_name}: "
+                    "it already has a column of that name"
+                )
+
+        properties = {"embedding_column": source_column, "embedding_identity": identity}
+        sid, base_schema_id, next_field_id = self._evolve_schema(
+            collection,
+            dataset_name,
+            add=[
+                {
+                    "name": column_name,
+                    "type": type_name,
+                    "purpose": {"type": VECTOR_INDEX_PURPOSE, "describes": source_column},
+                }
+            ],
+            drop=[],
+            rename={},
+            retype={},
+            author=author,
+            check=_refuse,
+            publish=False,
+        )
+
+        from .exceptions import SnapshotRaceError
+
+        # Readers resolve columns from the head snapshot's `schema_id`, so the
+        # schema is published by a snapshot over the same files: pointer,
+        # schema id and properties in ONE conditional document write. A dataset
+        # with no snapshot yet has nothing to re-point, and takes the pointer
+        # and properties by a plain update instead.
+        dataset = self.load_dataset(f"{collection}.{dataset_name}")
+        if dataset.metadata.current_schema_id != base_schema_id:
+            raise SnapshotRaceError(
+                f"{collection}.{dataset_name}'s schema moved while the embedding column "
+                f"was being declared (from {base_schema_id} to "
+                f"{dataset.metadata.current_schema_id}). Nothing was published; "
+                "declare it again."
+            )
+        snapshot = dataset.commit_schema_only(
+            sid,
+            author=author,
+            properties=properties,
+            commit_message=f"declare embedding column {column_name} on {source_column}",
+        )
+        if snapshot is None:
+            update = {"current-schema-id": sid, "next-field-id": next_field_id}
+            for name, value in properties.items():
+                update[f"properties.{name}"] = value
+            self._dataset_doc_ref(collection, dataset_name).update(update)
 
         emit_audit(
-            "alter_schema",
+            "declare_embedding_column",
             resource_type=ResourceType.DATASET,
             workspace=self.workspace,
             collection=collection,
             resource=dataset_name,
             author=author,
-            added=[c.get("name") for c in add],
-            dropped=drop,
-            renamed=rename,
-            retyped=sorted(retype),
+            column=column_name,
+            source_column=source_column,
+            column_type=type_name,
+            identity=identity,
+            snapshot_id=None if snapshot is None else snapshot.snapshot_id,
         )
         return sid
 
@@ -9305,22 +9542,22 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         snaps = self._snapshots_collection(namespace, dataset_name)
         snaps.document(str(snapshot.snapshot_id)).set(_snapshot_to_document(snapshot))
 
-    def _set_carrying_vector_indexes(self, doc_ref, document) -> None:
-        """Write the dataset document whole, carrying its vector index definitions from
-        a read in the SAME transaction (see catalog/vector_indexes.py).
-
-        Refuses a document that is gone (`_refuse_resurrection`)."""
+    def _set_refusing_resurrection(self, doc_ref, document, set_properties=None) -> None:
+        """Write the dataset document whole, in a transaction that first refuses a
+        document that is gone (`_refuse_resurrection`)."""
         from google.cloud import firestore
 
         @firestore.transactional
-        def _carry_and_set(transaction) -> None:
+        def _refuse_and_set(transaction) -> None:
             doc = doc_ref.get(transaction=transaction)
             _refuse_resurrection(doc, document)
-            transaction.set(doc_ref, _carry_vector_indexes(doc, document))
+            transaction.set(doc_ref, _carry_unowned_keys(doc, document, set_properties))
 
-        _carry_and_set(self.firestore_client.transaction())
+        _refuse_and_set(self.firestore_client.transaction())
 
-    def _set_if_pointer_unmoved(self, doc_ref, identifier: str, expected, document) -> None:
+    def _set_if_pointer_unmoved(
+        self, doc_ref, identifier: str, expected, document, set_properties=None
+    ) -> None:
         """Write `document` only if the pointer still reads `expected` — atomically.
 
         The read, the comparison and the write are ONE Firestore transaction: the
@@ -9345,7 +9582,6 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             # which a first commit to an empty dataset would otherwise "match".
             _refuse_resurrection(doc, document)
             stored = doc.to_dict().get("current-snapshot-id")
-            carried = _carry_vector_indexes(doc, document)
             if stored != expected:
                 raise SnapshotRaceError(
                     f"{identifier} moved while this commit was being built: it was "
@@ -9355,7 +9591,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                     "Re-read the dataset and rebuild the commit against its current "
                     "snapshot."
                 )
-            transaction.set(doc_ref, carried)
+            transaction.set(doc_ref, _carry_unowned_keys(doc, document, set_properties))
 
         _check_and_set(self.firestore_client.transaction())
 
@@ -9373,7 +9609,9 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             "collection": collection,
             "workspace": self.workspace,
             "location": metadata.location,
-            "properties": metadata.properties,
+            # NOT `properties`, `description`, `describer`, `suspended-at-ms`,
+            # `suspended-by`: their setters own them, and a commit carries the
+            # stored values (_COMMIT_CARRIED_DATASET_KEYS).
             "format-version": metadata.format_version,
             "annotations": metadata.annotations,
             # The head pointer - see DatasetMetadata.current_snapshot_id.
@@ -9381,10 +9619,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             "current-schema-id": metadata.current_schema_id,
             "timestamp-ms": metadata.timestamp_ms,
             "author": metadata.author,
-            "description": metadata.description,
-            "describer": metadata.describer,
-            "maintenance-policy": metadata.maintenance_policy,
-            "sort-orders": metadata.sort_orders,
+            # NOT `maintenance-policy` or `sort-orders`: their setters own them,
+            # and a commit carries the stored values (_COMMIT_CARRIED_DATASET_KEYS).
             "refresh-frequency-mins": metadata.refresh_frequency_mins,
             # Materialized-view registration. This `set()` replaces the
             # whole document, so omitting these would de-register a
@@ -9396,8 +9632,6 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             # writing this document (see DatasetMetadata.sources).
             "sources": list(metadata.sources or []),
             "sources-complete": bool(metadata.sources_complete),
-            "suspended-at-ms": metadata.suspended_at_ms,
-            "suspended-by": metadata.suspended_by,
             "last-refreshed-at-ms": metadata.last_refreshed_at_ms,
             "last-refresh-status": metadata.last_refresh_status,
             "last-refresh-execution-id": metadata.last_refresh_execution_id,
@@ -9423,6 +9657,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         identifier: str,
         metadata: DatasetMetadata,
         expected_current_snapshot_id=_NO_SNAPSHOT_EXPECTATION,
+        set_properties: dict | None = None,
     ) -> None:
         """Persist dataset-level metadata and snapshots to Firestore.
 
@@ -9437,15 +9672,22 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         The check and the write are ONE Firestore transaction. A read-back
         followed by a write would only narrow the race, never close it - which
         is exactly what compaction's `_dataset_moved_under_us` says about itself.
+
+        The document is NOT written whole from `metadata`: the keys other methods
+        own (`_COMMIT_CARRIED_DATASET_KEYS` - properties, description, sort
+        order, maintenance policy, suspension, lock, field-id counter) are taken
+        from the stored document read in the same transaction. A commit that
+        sets properties on purpose names them in `set_properties`; they are
+        merged onto the stored map.
         """
         collection, dataset_name = identifier.split(".")
         doc_ref = self._dataset_doc_ref(collection, dataset_name)
         document = self._dataset_document(collection, dataset_name, metadata)
         if expected_current_snapshot_id is _NO_SNAPSHOT_EXPECTATION:
-            self._set_carrying_vector_indexes(doc_ref, document)
+            self._set_refusing_resurrection(doc_ref, document, set_properties)
         else:
             self._set_if_pointer_unmoved(
-                doc_ref, identifier, expected_current_snapshot_id, document
+                doc_ref, identifier, expected_current_snapshot_id, document, set_properties
             )
 
         # Metadata persisted in primary `datasets` collection only.
@@ -9523,11 +9765,18 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         back to the historical ``enumerate(..., start=1)`` behavior for
         callers that haven't been updated to pass allocated ids.
         """
+        # `purpose` per column, parallel to `entries` - only the two shapes that
+        # can carry one (stored dicts and relation-schema columns) fill it; a
+        # Morsel's schema has no such notion.
+        purposes: list = []
         stored = _stored_columns_of(schema)
         if stored is not None:
             entries = [(name, quartet) for name, quartet in stored]
+            source = schema.get("columns") if isinstance(schema, dict) else schema
+            purposes = [column.get("purpose") for column in source or []]
         elif hasattr(schema, "columns"):
             entries = [(col.name, _core_type_to_stored(col.column_type)) for col in schema.columns]
+            purposes = [getattr(col, "purpose", None) for col in schema.columns]
         elif hasattr(schema, "num_rows") and hasattr(schema, "column_names"):
             # Duck-typed as a draken Morsel. Don't check for `.schema`
             # directly — older draken releases (e.g. 0.4.2) don't expose it.
@@ -9552,20 +9801,27 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             )
         ids = field_ids if field_ids is not None else range(1, len(entries) + 1)
 
+        purposes = purposes or [None] * len(entries)
+
         cols = []
-        for col_id, (name, (type_name, element_type, precision, scale)) in zip(ids, entries):
-            cols.append(
-                {
-                    "id": col_id,
-                    "name": name,
-                    "type": type_name,
-                    "element-type": element_type,
-                    "scale": scale,
-                    "precision": precision,
-                    "expectation-policies": [],
-                    "annotations": [],
-                }
-            )
+        for col_id, (name, (type_name, element_type, precision, scale)), purpose in zip(
+            ids, entries, purposes
+        ):
+            column = {
+                "id": col_id,
+                "name": name,
+                "type": type_name,
+                "element-type": element_type,
+                "scale": scale,
+                "precision": precision,
+                "expectation-policies": [],
+                "annotations": [],
+            }
+            # Written only when there is one: an ordinary column carries no
+            # `purpose` key at all (see SchemaColumn.purpose).
+            if purpose is not None:
+                column["purpose"] = dict(purpose)
+            cols.append(column)
 
         return cols
 

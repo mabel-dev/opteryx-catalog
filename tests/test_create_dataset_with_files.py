@@ -83,3 +83,20 @@ def test_an_existing_name_is_refused_without_writing(catalog):
 
     assert _doc(catalog).to_dict() == before
     assert list(_snapshot_docs(catalog)) == []
+
+
+def test_creation_writes_sort_orders_and_maintenance_policy(catalog):
+    """`_dataset_document` no longer carries these two fields - a commit takes the
+    stored ones - so the creating write must add them itself."""
+    catalog.create_dataset_with_files(IDENTIFIER, None, entries=[], author="alice", read_sources=[])
+
+    stored = _doc(catalog).to_dict()
+    assert stored["sort-orders"] == []
+    # Likewise every other field a commit now carries rather than writes.
+    assert stored["properties"] == {}
+    for key in ("description", "describer", "suspended-at-ms", "suspended-by"):
+        assert key in stored and stored[key] is None
+    assert stored["maintenance-policy"] == {
+        "retained-snapshot-age-days": None,
+        "compaction-policy": "performance",
+    }

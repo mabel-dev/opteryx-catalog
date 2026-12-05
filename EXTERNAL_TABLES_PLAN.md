@@ -82,7 +82,7 @@ table nobody can query.
   both as upstream and as target.
 - `catalog/dataset.py`: one `_refuse_if_external(operation)` at the top of every public
   write - `append`, `add_files`, `truncate_and_add_files`, the streaming writer, MoR
-  deletes, merge, rollback, tag create, vector index create. New exception
+  deletes, merge, rollback, tag create. New exception
   `ExternalTableReadOnly` in `exceptions.py`, naming the operation and saying the source
   is the customer's to change.
 

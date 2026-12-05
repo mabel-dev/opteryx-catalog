@@ -725,30 +725,6 @@ class GcsFileIO(FileIO):
                     "returned no continuation token"
                 )
 
-    # -- resumable sessions handed to native code ------------------------------------
-    #
-    # A native writer streaming an object too large for memory (the vector index file,
-    # opteryx-core docs/VECTOR_INDEX_DESIGN.md) PUTs its bytes straight to a resumable
-    # session URI and finishes the session itself. Opening the session needs credentials,
-    # so it happens here; the URI is then its own credential, and no bytes pass through
-    # Python.
-
-    def open_upload_session(self, location: str) -> str:
-        """Open a resumable upload session for `location` and return its session URI.
-        The object exists only once a writer finishes the session."""
-        self._read_cache.pop(location, None)
-        stream = _GcsOutputStream(location, self._session, self.get_access_token)
-        stream._start_session()
-        return stream._session_uri
-
-    def cancel_upload_session(self, session_uri: str) -> None:
-        """Cancel an unfinished session (best effort - an abandoned session expires
-        on its own and never becomes an object)."""
-        try:
-            self._session.delete(session_uri, timeout=10)
-        except requests.RequestException:
-            logger.warning("Could not cancel a resumable upload session")
-
     def list_files(self, prefix: str) -> list:
         """List files under a storage prefix (gs://bucket/path).
 
