@@ -577,3 +577,16 @@ def test_a_column_missing_from_the_schema_is_still_refused(dataset):
     assert store == files_before
     assert catalog.altered is None
     assert committed == {}
+
+
+def test_unset_properties_ride_the_commit(dataset):
+    """`drop_embedding_column`: the properties go in the same commit as the column."""
+    ds, _store, _catalog, _paths, committed = _declared(dataset)
+
+    ds.alter_columns(
+        drop=["label_embedding"],
+        author="alice",
+        unset_properties=("embedding_column", "embedding_identity"),
+    )
+
+    assert committed["unset_properties"] == ("embedding_column", "embedding_identity")

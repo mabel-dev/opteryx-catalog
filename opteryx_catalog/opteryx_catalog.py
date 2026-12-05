@@ -1051,19 +1051,27 @@ _COMMIT_CARRIED_DATASET_KEYS = (
 )
 
 
-def _carry_unowned_keys(stored_doc, document: dict, set_properties: dict | None = None) -> dict:
+def _carry_unowned_keys(
+    stored_doc,
+    document: dict,
+    set_properties: dict | None = None,
+    unset_properties: tuple = (),
+) -> dict:
     """`document` plus the `_COMMIT_CARRIED_DATASET_KEYS` from `stored_doc`, the
     copy read in the same transaction as the write.
 
     `set_properties` are the property keys THIS commit sets on purpose
     (`SimpleDataset.commit_schema_only`): merged on top of the stored map, so a
-    key another writer set since this commit loaded the dataset survives."""
+    key another writer set since this commit loaded the dataset survives.
+    `unset_properties` are the keys THIS commit removes on purpose
+    (`drop_embedding_column`), taken out of that same stored map."""
     if not stored_doc.exists:
         return document
     stored = stored_doc.to_dict() or {}
     carried = dict(document)
-    if set_properties:
-        carried["properties"] = {**(stored.get("properties") or {}), **set_properties}
+    if set_properties or unset_properties:
+        merged = {**(stored.get("properties") or {}), **(set_properties or {})}
+        carried["properties"] = {k: v for k, v in merged.items() if k not in unset_properties}
     for key in _COMMIT_CARRIED_DATASET_KEYS:
         if key not in stored:
             continue
@@ -9126,7 +9134,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                         raise ValueError(
                             f"cannot unset {name} on {collection}.{dataset_name}: its "
                             f"embedding column '{column.get('name')}' still depends on "
-                            "it. Drop the embedding column first."
+                            "it. drop_embedding_column removes the column and both "
+                            "properties together."
                         )
             transaction.update(doc_ref, {f"properties.{name}": firestore.DELETE_FIELD})
             return True
@@ -9353,7 +9362,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         author: str | None = None,
     ) -> str:
         """Declare the embedding column of a dataset
-        (``ALTER TABLE ... SET TBLPROPERTIES ('embedding_column' = ...)``).
+        (``CREATE EMBEDDING INDEX <column_name> ON t (<source_column>)``).
 
         Appends ONE nullable column, `column_name`, of `column_type` - which must
         be a VECTOR(n), given as an Opteryx ``ColumnType`` or already in the
@@ -9476,6 +9485,65 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         )
         return sid
 
+    def drop_embedding_column(
+        self,
+        identifier: str | tuple,
+        column_name: str,
+        author: str | None = None,
+    ) -> str:
+        """Drop the embedding column of a dataset
+        (``DROP EMBEDDING INDEX <column_name> ON t``) - the inverse of
+        `declare_embedding_column`.
+
+        The column goes the way any column goes (`SimpleDataset.alter_columns`:
+        every current file is rewritten without it, so a later index cannot
+        read vectors made by an embedder it did not pin), and the commit that
+        publishes those files also removes the properties ``embedding_column``
+        and ``embedding_identity`` - in its ONE conditional document write, so
+        no reader sees the column without its identity or the identity without
+        its column.
+
+        Returns:
+            The new schema id.
+
+        Raises:
+            DatasetNotFound: If the dataset does not exist.
+            ValueError: If `column_name` is not the dataset's vector_index column.
+        """
+        if isinstance(identifier, (tuple, list)):
+            collection, dataset_name = identifier[0], identifier[1]
+        else:
+            collection, dataset_name = identifier.split(".")
+
+        dataset = self.load_dataset(f"{collection}.{dataset_name}")
+        schema = dataset.schema()
+        columns = [] if schema is None else schema.columns
+        if not any(
+            c.name == column_name and (c.purpose or {}).get("type") == VECTOR_INDEX_PURPOSE
+            for c in columns
+        ):
+            raise ValueError(
+                f"{collection}.{dataset_name} has no embedding column named '{column_name}'"
+            )
+
+        sid = dataset.alter_columns(
+            drop=[column_name],
+            author=author,
+            commit_message=f"drop embedding column {column_name}",
+            unset_properties=_EMBEDDING_PROPERTIES,
+        )
+
+        emit_audit(
+            "drop_embedding_column",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            column=column_name,
+        )
+        return sid
+
     def write_parquet_manifest(
         self, snapshot_id: int, entries: list[dict], dataset_location: str
     ) -> str | None:
@@ -9542,7 +9610,9 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         snaps = self._snapshots_collection(namespace, dataset_name)
         snaps.document(str(snapshot.snapshot_id)).set(_snapshot_to_document(snapshot))
 
-    def _set_refusing_resurrection(self, doc_ref, document, set_properties=None) -> None:
+    def _set_refusing_resurrection(
+        self, doc_ref, document, set_properties=None, unset_properties=()
+    ) -> None:
         """Write the dataset document whole, in a transaction that first refuses a
         document that is gone (`_refuse_resurrection`)."""
         from google.cloud import firestore
@@ -9551,12 +9621,14 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         def _refuse_and_set(transaction) -> None:
             doc = doc_ref.get(transaction=transaction)
             _refuse_resurrection(doc, document)
-            transaction.set(doc_ref, _carry_unowned_keys(doc, document, set_properties))
+            transaction.set(
+                doc_ref, _carry_unowned_keys(doc, document, set_properties, unset_properties)
+            )
 
         _refuse_and_set(self.firestore_client.transaction())
 
     def _set_if_pointer_unmoved(
-        self, doc_ref, identifier: str, expected, document, set_properties=None
+        self, doc_ref, identifier: str, expected, document, set_properties=None, unset_properties=()
     ) -> None:
         """Write `document` only if the pointer still reads `expected` — atomically.
 
@@ -9591,7 +9663,9 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                     "Re-read the dataset and rebuild the commit against its current "
                     "snapshot."
                 )
-            transaction.set(doc_ref, _carry_unowned_keys(doc, document, set_properties))
+            transaction.set(
+                doc_ref, _carry_unowned_keys(doc, document, set_properties, unset_properties)
+            )
 
         _check_and_set(self.firestore_client.transaction())
 
@@ -9658,6 +9732,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         metadata: DatasetMetadata,
         expected_current_snapshot_id=_NO_SNAPSHOT_EXPECTATION,
         set_properties: dict | None = None,
+        unset_properties: tuple = (),
     ) -> None:
         """Persist dataset-level metadata and snapshots to Firestore.
 
@@ -9678,16 +9753,22 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         order, maintenance policy, suspension, lock, field-id counter) are taken
         from the stored document read in the same transaction. A commit that
         sets properties on purpose names them in `set_properties`; they are
-        merged onto the stored map.
+        merged onto the stored map. One that removes them names them in
+        `unset_properties`; they are taken out of it.
         """
         collection, dataset_name = identifier.split(".")
         doc_ref = self._dataset_doc_ref(collection, dataset_name)
         document = self._dataset_document(collection, dataset_name, metadata)
         if expected_current_snapshot_id is _NO_SNAPSHOT_EXPECTATION:
-            self._set_refusing_resurrection(doc_ref, document, set_properties)
+            self._set_refusing_resurrection(doc_ref, document, set_properties, unset_properties)
         else:
             self._set_if_pointer_unmoved(
-                doc_ref, identifier, expected_current_snapshot_id, document, set_properties
+                doc_ref,
+                identifier,
+                expected_current_snapshot_id,
+                document,
+                set_properties,
+                unset_properties,
             )
 
         # Metadata persisted in primary `datasets` collection only.

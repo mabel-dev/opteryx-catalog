@@ -1888,6 +1888,7 @@ class SimpleDataset(Dataset):
         retype: dict | None = None,
         author: str | None = None,
         commit_message: str | None = None,
+        unset_properties: tuple = (),
     ):
         """Change the dataset's COLUMNS - ``ALTER TABLE ... ADD/DROP/RENAME/ALTER COLUMN``.
 
@@ -1924,6 +1925,8 @@ class SimpleDataset(Dataset):
             author: The identity making the change - None when unauthenticated,
                 never substituted (see audit.emit_audit).
             commit_message: Optional message recorded on the snapshot.
+            unset_properties: Dataset properties the commit removes in its own
+                document write (``drop_embedding_column``).
 
         Raises:
             ValueError: If no author was given, or the requested change is not
@@ -2088,6 +2091,7 @@ class SimpleDataset(Dataset):
             # here would delete a true record because a type was widened.
             read_sources=[],
             preserves_sources=True,
+            unset_properties=unset_properties,
         )
 
         emit_audit(
@@ -2626,6 +2630,7 @@ class SimpleDataset(Dataset):
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
         borrowed_paths: Iterable[str] | None = None,
+        unset_properties: tuple = (),
     ):
         """Truncate dataset (logical) and set manifest to provided files.
 
@@ -2802,7 +2807,9 @@ class SimpleDataset(Dataset):
 
         if self.catalog and hasattr(self.catalog, "save_snapshot"):
             self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
+        for name in unset_properties:
+            self.metadata.properties.pop(name, None)
+        self._persist_metadata(unset_properties=unset_properties)
 
         self._after_commit(author, snap)
 
@@ -2820,7 +2827,9 @@ class SimpleDataset(Dataset):
         self._expected_current_snapshot_id = self.metadata.current_snapshot_id
         self.metadata.current_snapshot_id = snapshot_id
 
-    def _persist_metadata(self, set_properties: dict | None = None) -> None:
+    def _persist_metadata(
+        self, set_properties: dict | None = None, unset_properties: tuple = ()
+    ) -> None:
         """Write the dataset document, conditional on the pointer not having moved.
 
         The condition is the whole point: every commit builds its manifest from a
@@ -2840,6 +2849,8 @@ class SimpleDataset(Dataset):
         if not (self.catalog and hasattr(self.catalog, "save_dataset_metadata")):
             return
         extra = {"set_properties": dict(set_properties)} if set_properties else {}
+        if unset_properties:
+            extra["unset_properties"] = tuple(unset_properties)
         self.catalog.save_dataset_metadata(
             self.identifier,
             self.metadata,

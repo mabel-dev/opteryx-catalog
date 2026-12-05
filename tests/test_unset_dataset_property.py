@@ -198,7 +198,7 @@ def test_an_embedding_property_is_refused_while_the_embedding_column_exists(name
         ],
     )
 
-    with pytest.raises(ValueError, match="Drop the embedding column first"):
+    with pytest.raises(ValueError, match="drop_embedding_column removes the column"):
         catalog.unset_dataset_property("coll.tbl", name, author="alice")
 
     assert _properties(dataset_ref) == properties
