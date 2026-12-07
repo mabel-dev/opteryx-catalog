@@ -1493,9 +1493,7 @@ class SimpleDataset(Dataset):
         self._advance_current_snapshot(snapshot_id)
 
         # persist metadata (let errors propagate)
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
+        self._publish(snap)
 
         self._emit_audit(
             "append",
@@ -2213,9 +2211,7 @@ class SimpleDataset(Dataset):
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
 
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
+        self._publish(snap)
 
         self._after_commit(author, snap)
 
@@ -2413,10 +2409,8 @@ class SimpleDataset(Dataset):
             manifest=manifest,
         )
         for attempt in range(1, ADD_FILES_COMMIT_ATTEMPTS + 1):
-            if self.catalog and hasattr(self.catalog, "save_snapshot"):
-                self.catalog.save_snapshot(self.identifier, snap)
             try:
-                self._persist_metadata()
+                self._publish(snap)
                 break
             except SnapshotRaceError:
                 if attempt == ADD_FILES_COMMIT_ATTEMPTS or not self._rebase_onto_current():
@@ -2805,11 +2799,9 @@ class SimpleDataset(Dataset):
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
 
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
         for name in unset_properties:
             self.metadata.properties.pop(name, None)
-        self._persist_metadata(unset_properties=unset_properties)
+        self._publish(snap, unset_properties=unset_properties)
 
         self._after_commit(author, snap)
 
@@ -2861,6 +2853,26 @@ class SimpleDataset(Dataset):
         )
         self._expected_current_snapshot_id = _NO_SNAPSHOT_EXPECTATION
 
+    def _publish(
+        self, snap: Snapshot, set_properties: dict | None = None, unset_properties: tuple = ()
+    ) -> None:
+        """Commit `snap`: move the pointer (conditionally), THEN write its snapshot document.
+
+        The order is the fix for a lost update. Two writers that build on the same head in
+        the same millisecond allocate the same id, and the snapshot document used to be
+        written BEFORE the pointer swap - so the loser of the swap overwrote the winner's
+        document with its own manifest, which never held the winner's files, and then
+        rebased onto that. A commit that loses the swap now writes nothing at all.
+
+        The Firestore catalog writes the head snapshot document inside the swap's own
+        transaction (and refuses an id that is already taken), so the pointer never names a
+        document that is missing or another writer's; the `save_snapshot` here is then a
+        same-content rewrite, kept for catalogs that store snapshots only through it.
+        """
+        self._persist_metadata(set_properties=set_properties, unset_properties=unset_properties)
+        if self.catalog and hasattr(self.catalog, "save_snapshot"):
+            self.catalog.save_snapshot(self.identifier, snap)
+
     def _allocate_snapshot_id(self) -> int:
         """A snapshot id strictly greater than every one already recorded.
 
@@ -2870,6 +2882,13 @@ class SimpleDataset(Dataset):
         (``metadata/deletes-<id>.parquet``), so a collision silently
         overwrites the previous commit's delete state rather than merely
         racing a snapshot document.
+
+        This is unique within ONE writer's view of the dataset only. Two
+        writers on the same head can draw the same id; what makes the stored
+        ids unique is that an id is claimed only by the commit that wins the
+        pointer swap (`_publish`), and the swap refuses an id whose document
+        already exists. The loser re-draws on its rebase, from a head that now
+        includes the winner.
         """
         snapshot_id = int(time.time() * 1000)
         highest = max((s.snapshot_id for s in self.metadata.snapshots), default=0)
@@ -2968,9 +2987,7 @@ class SimpleDataset(Dataset):
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
 
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
+        self._publish(snap)
 
         self._emit_audit(
             audit_action,
@@ -3278,9 +3295,7 @@ class SimpleDataset(Dataset):
         self._stamp_provenance(snap, read_sources, produced_by)
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
+        self._publish(snap)
 
         self._emit_audit(
             "compact",
@@ -4033,9 +4048,7 @@ class SimpleDataset(Dataset):
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
 
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata(set_properties=properties)
+        self._publish(snap, set_properties=properties)
         return snap
 
     def refresh_manifest(self, agent: str, author: str | None = None) -> int:
@@ -4204,9 +4217,7 @@ class SimpleDataset(Dataset):
         self._advance_current_snapshot(snapshot_id)
 
         # persist
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
-            self.catalog.save_snapshot(self.identifier, snap)
-        self._persist_metadata()
+        self._publish(snap)
 
         return snapshot_id
 
@@ -4360,10 +4371,13 @@ class SimpleDataset(Dataset):
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
 
-        if self.catalog and hasattr(self.catalog, "save_snapshot"):
+        if commit_truncation:
+            # Conditional like every other commit. A truncate's manifest does not depend on
+            # its parent, but its ancestry does: an unconditional write dropped whatever
+            # landed after the truncate read the head out of the dataset's history.
+            self._publish(snap)
+        elif self.catalog and hasattr(self.catalog, "save_snapshot"):
             self.catalog.save_snapshot(self.identifier, snap)
-        if commit_truncation and self.catalog and hasattr(self.catalog, "save_dataset_metadata"):
-            self.catalog.save_dataset_metadata(self.identifier, self.metadata)
 
         self._emit_audit(
             "truncate",

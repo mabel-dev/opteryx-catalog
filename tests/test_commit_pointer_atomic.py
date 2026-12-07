@@ -88,3 +88,65 @@ def test_unconditional_save_still_writes_directly():
     _dataset(catalog, head=100)
     catalog.save_dataset_metadata(IDENTIFIER, _metadata(100))
     assert _stored(catalog)["current-snapshot-id"] == 100
+
+
+def _metadata_with_head(head_id, parent_id, manifest):
+    from opteryx_catalog.catalog.metadata import Snapshot
+
+    meta = _metadata(head_id)
+    meta.snapshots = [
+        Snapshot(
+            snapshot_id=head_id,
+            timestamp_ms=head_id,
+            author="writer",
+            sequence_number=2,
+            operation_type="add-files",
+            parent_snapshot_id=parent_id,
+            manifest_list=manifest,
+        )
+    ]
+    return meta
+
+
+def _snapshot_doc(catalog, snapshot_id):
+    coll, name = IDENTIFIER.split(".", 1)
+    ref = catalog._snapshots_collection(coll, name).document(str(snapshot_id))
+    return ref.get().to_dict() if ref._exists else None
+
+
+def test_the_head_snapshot_document_is_written_inside_the_transaction():
+    """The pointer and the document it names land together, never one without the other."""
+    catalog = _atomic_catalog()
+    _dataset(catalog, head=100)
+    coll, name = IDENTIFIER.split(".", 1)
+
+    def set_outside_transaction(data, merge=False):
+        raise AssertionError("head snapshot document written outside the transaction")
+
+    catalog._snapshots_collection(coll, name).document("200").set = set_outside_transaction
+    meta = _metadata_with_head(200, 100, "mem://manifest-200-a.parquet")
+    with pytest.raises(AssertionError, match="outside the transaction"):
+        # The post-transaction upsert of every snapshot still runs after the commit, which
+        # is how we know the transaction got there first: it already holds the document.
+        catalog.save_dataset_metadata(IDENTIFIER, meta, expected_current_snapshot_id=100)
+    assert _stored(catalog)["current-snapshot-id"] == 200
+    assert _snapshot_doc(catalog, 200)["manifest"] == "mem://manifest-200-a.parquet"
+
+
+def test_a_snapshot_id_another_writer_already_claimed_is_refused():
+    """Two writers on one head in the same millisecond draw the same id. The pointer swap is
+    not enough on its own: the id's document must not be replaced by a second writer."""
+    catalog = _atomic_catalog()
+    _dataset(catalog, head=100)
+    fake._snapshot(catalog, 200, manifest="mem://manifest-200-winner.parquet")
+    before = _stored(catalog)
+
+    with pytest.raises(SnapshotRaceError, match="already taken"):
+        catalog.save_dataset_metadata(
+            IDENTIFIER,
+            _metadata_with_head(200, 100, "mem://manifest-200-loser.parquet"),
+            expected_current_snapshot_id=100,
+        )
+
+    assert _stored(catalog) == before
+    assert _snapshot_doc(catalog, 200)["manifest"] == "mem://manifest-200-winner.parquet"

@@ -9628,7 +9628,15 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         _refuse_and_set(self.firestore_client.transaction())
 
     def _set_if_pointer_unmoved(
-        self, doc_ref, identifier: str, expected, document, set_properties=None, unset_properties=()
+        self,
+        doc_ref,
+        identifier: str,
+        expected,
+        document,
+        set_properties=None,
+        unset_properties=(),
+        head_ref=None,
+        head_document=None,
     ) -> None:
         """Write `document` only if the pointer still reads `expected` — atomically.
 
@@ -9642,6 +9650,15 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         (This previously checked in its own transaction and wrote AFTER it, outside
         any transaction, so two writers could both pass the check and the later
         `set()` silently replaced the earlier commit.)
+
+        `head_ref`/`head_document`, when given, are the snapshot document the new
+        pointer names. It is written in the SAME transaction, so the pointer never
+        names a document that is missing, and it is CLAIMED there: a document already
+        at that id is refused (SnapshotRaceError). Snapshot ids are drawn from the
+        clock by each writer independently, so two writers on one head in the same
+        millisecond draw the same id - and before this, the loser's snapshot document
+        (written ahead of the swap) replaced the winner's, taking the winner's files
+        out of the dataset (2026-12-07).
         """
         from google.cloud import firestore
 
@@ -9650,6 +9667,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         @firestore.transactional
         def _check_and_set(transaction) -> None:
             doc = doc_ref.get(transaction=transaction)
+            # Every read before any write: Firestore refuses a read after a write.
+            head_taken = head_ref is not None and head_ref.get(transaction=transaction).exists
             # Before the pointer test: a missing document reads as pointer None,
             # which a first commit to an empty dataset would otherwise "match".
             _refuse_resurrection(doc, document)
@@ -9663,6 +9682,14 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                     "Re-read the dataset and rebuild the commit against its current "
                     "snapshot."
                 )
+            if head_taken:
+                raise SnapshotRaceError(
+                    f"{identifier}: snapshot id {head_ref.id} is already taken - another "
+                    "commit drew the same id. Nothing has been published. Re-read the "
+                    "dataset and rebuild the commit; the new id is drawn above its head."
+                )
+            if head_ref is not None:
+                transaction.set(head_ref, head_document)
             transaction.set(
                 doc_ref, _carry_unowned_keys(doc, document, set_properties, unset_properties)
             )
@@ -9762,6 +9789,17 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         if expected_current_snapshot_id is _NO_SNAPSHOT_EXPECTATION:
             self._set_refusing_resurrection(doc_ref, document, set_properties, unset_properties)
         else:
+            head = next(
+                (s for s in metadata.snapshots if s.snapshot_id == metadata.current_snapshot_id),
+                None,
+            )
+            head_ref = (
+                self._snapshots_collection(collection, dataset_name).document(
+                    str(head.snapshot_id)
+                )
+                if head is not None and head.snapshot_id != expected_current_snapshot_id
+                else None
+            )
             self._set_if_pointer_unmoved(
                 doc_ref,
                 identifier,
@@ -9769,6 +9807,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 document,
                 set_properties,
                 unset_properties,
+                head_ref=head_ref,
+                head_document=_snapshot_to_document(head) if head_ref is not None else None,
             )
 
         # Metadata persisted in primary `datasets` collection only.
