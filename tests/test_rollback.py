@@ -44,6 +44,14 @@ class _DocRef:
     def get(self, transaction=None):
         return _Doc(self.id, self._data, self._exists)
 
+    def collections(self):
+        # Firestore lists a subcollection only while it holds a document.
+        return [
+            coll
+            for coll in self._subcollections.values()
+            if any(ref._exists for ref in coll._docs.values())
+        ]
+
     def set(self, data, merge=False):
         self._data = {**self._data, **data} if merge else dict(data)
         self._exists = True

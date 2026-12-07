@@ -134,6 +134,14 @@ class _DocRef:
     def get(self):
         return self._doc
 
+    def collections(self):
+        # Firestore lists a subcollection only while it holds a document.
+        return [
+            coll
+            for coll in self._subcollections.values()
+            if any(ref._doc.exists for ref in coll._docs.values())
+        ]
+
     def set(self, data):
         self.written = data
         self._doc = _Doc(self.id, dict(data), exists=True)
@@ -174,6 +182,8 @@ def _catalog():
     catalog._catalog_ref = _Collection("ws")
     # Location allocation is tested in test_create_location.py.
     catalog._location_in_use = lambda location: False
+    # A dataset is created only in a collection that exists.
+    catalog._collection_ref("coll").set({"name": "coll"})
     return catalog
 
 

@@ -31,6 +31,8 @@ def catalog(monkeypatch):
     catalog.write_manifest_bytes = lambda snapshot_id, data, location: "mem://manifest"
     catalog._announce_dataset_created = lambda *a, **k: None
     monkeypatch.setattr(SimpleDataset, "_after_commit", lambda self, author, snapshot: None)
+    # A dataset is created only in a collection that exists.
+    catalog._collection_ref(IDENTIFIER.split(".")[0]).set({"name": "reports"})
     return catalog
 
 

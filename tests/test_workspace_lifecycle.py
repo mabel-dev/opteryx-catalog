@@ -69,6 +69,14 @@ class _DocRef:
             self._subcollections[name] = _Collection(name, log=self.log)
         return self._subcollections[name]
 
+    def collections(self):
+        # Firestore lists a subcollection only while it holds a document.
+        return [
+            coll
+            for coll in self._subcollections.values()
+            if any(ref._doc.exists for ref in coll._docs.values())
+        ]
+
 
 class _Collection:
     """A stand-in for a Firestore CollectionReference."""
@@ -677,6 +685,8 @@ def test_create_dataset_initializes_lock_fields_to_none():
     catalog._catalog_ref = _Collection("ws", log=log)
     # Location allocation is tested in test_create_location.py.
     catalog._location_in_use = lambda location: False
+    catalog._collection_ref("coll").set({"name": "coll"})
+    log.clear()
 
     with patch("opteryx_catalog.opteryx_catalog.send_webhook"):
         catalog.create_dataset("coll.tbl", schema=None, author="alice")

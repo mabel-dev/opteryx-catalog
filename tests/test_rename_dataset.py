@@ -58,6 +58,14 @@ class _Ref:
             {**self._client.docs.get(self.path, {}), **data} if merge else dict(data)
         )
 
+    def collections(self):
+        # Firestore lists a subcollection only while it holds a document.
+        n = len(self.path)
+        names = sorted(
+            {p[n] for p in self._client.docs if len(p) > n + 1 and p[:n] == self.path}
+        )
+        return [_Coll(self._client, self.path + (name,)) for name in names]
+
     def update(self, data):
         self._client.docs[self.path] = {**self._client.docs[self.path], **data}
 

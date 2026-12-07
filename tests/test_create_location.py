@@ -47,6 +47,9 @@ def catalog(monkeypatch):
     catalog.io = _NoStorage()
     catalog._storage_client = _Storage()
     catalog._repoint_inbound_relationships = lambda *a, **k: []
+    # A dataset is created only in a collection that exists.
+    for collection in ("coll", "other"):
+        catalog._collection_ref(collection).set({"name": collection})
     return catalog
 
 

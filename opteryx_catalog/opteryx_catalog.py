@@ -1369,6 +1369,29 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             return "property graph"
         return None
 
+    def require_collection(self, collection: str) -> None:
+        """Refuse to create a dataset in a collection that does not exist.
+
+        A collection is a namespace with its own grants, made deliberately with
+        `create_collection`. Firestore needs no parent document to write a
+        child, so without this check a CREATE TABLE ... AS into a mistyped
+        collection quietly founded it: datasets listed under a collection
+        nobody created and nobody owns.
+
+        Exists means the collection document exists OR something already lives
+        under it. The second case is a collection founded that way before this
+        check: `list_collections` lists it, and refusing new datasets in it now
+        would break its users without protecting anyone.
+        """
+        doc_ref = self._collection_ref(collection)
+        if doc_ref.get().exists:
+            return
+        if next(iter(doc_ref.collections()), None) is not None:
+            return
+        raise CollectionNotFound(
+            f"Collection not found: {collection} - create it with CREATE COLLECTION first"
+        )
+
     def assert_name_free(self, collection: str, name: str, kind: str) -> None:
         """Refuse `collection.name` if another KIND of object already holds it.
 
@@ -1608,6 +1631,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         if author is None:
             raise ValueError("author must be provided when creating a dataset")
         collection, dataset_name = identifier.split(".")
+        self.require_collection(collection)
         doc_ref = self._dataset_doc_ref(collection, dataset_name)
         # Check primary `datasets` location
         if doc_ref.get().exists:
@@ -1781,6 +1805,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         if author is None:
             raise ValueError("author must be provided when creating a dataset")
         collection, dataset_name = identifier.split(".")
+        self.require_collection(collection)
         doc_ref = self._dataset_doc_ref(collection, dataset_name)
         if doc_ref.get().exists:
             raise DatasetAlreadyExists(f"Dataset already exists: {identifier}")
