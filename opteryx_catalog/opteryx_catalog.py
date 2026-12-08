@@ -9375,7 +9375,121 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             for name, value in (properties or {}).items():
                 update[f"properties.{name}"] = value
             doc_ref.update(update)
+        else:
+            # The counter advances NOW, published or not: a commit carries the stored
+            # counter (_COMMIT_CARRIED_DATASET_KEYS) and never writes its own, so the
+            # schema-only commit that publishes this schema would leave it naming an
+            # id the schema has already handed out. Skipping ids is harmless.
+            doc_ref.update({"next-field-id": next_field_id})
         return sid, current_schema_id, next_field_id
+
+    def _publish_schema_only(
+        self,
+        collection: str,
+        dataset_name: str,
+        sid: str,
+        base_schema_id: str,
+        next_field_id: int,
+        author: str | None,
+        commit_message: str,
+        properties: dict | None = None,
+    ):
+        """Publish a schema written by `_evolve_schema(publish=False)` with a snapshot
+        over the head's files (`SimpleDataset.commit_schema_only`), or by pointer on a
+        dataset with no snapshot yet. Returns the snapshot, or None.
+
+        A schema-only commit carries no files, so a lost pointer race is retried on
+        the new head - sound whatever landed, since this snapshot reuses that head's
+        manifest. A moved SCHEMA is not retried: `sid` was evolved from
+        `base_schema_id` and would silently undo the other change.
+        """
+        from .catalog.dataset import ADD_FILES_COMMIT_ATTEMPTS
+        from .exceptions import SnapshotRaceError
+
+        for attempt in range(1, ADD_FILES_COMMIT_ATTEMPTS + 1):
+            dataset = self.load_dataset(f"{collection}.{dataset_name}")
+            if dataset.metadata.current_schema_id != base_schema_id:
+                raise SnapshotRaceError(
+                    f"{collection}.{dataset_name}'s schema moved while it was being changed "
+                    f"(from {base_schema_id} to {dataset.metadata.current_schema_id}). "
+                    "Nothing was published; run the change again."
+                )
+            try:
+                snapshot = dataset.commit_schema_only(
+                    sid, author=author, properties=properties, commit_message=commit_message
+                )
+                break
+            except SnapshotRaceError:
+                if attempt == ADD_FILES_COMMIT_ATTEMPTS:
+                    raise
+        if snapshot is None:
+            update = {"current-schema-id": sid, "next-field-id": next_field_id}
+            for name, value in (properties or {}).items():
+                update[f"properties.{name}"] = value
+            self._dataset_doc_ref(collection, dataset_name).update(update)
+        return snapshot
+
+    def add_dataset_columns(
+        self,
+        identifier: str | tuple,
+        add: list[dict],
+        author: str | None = None,
+        commit_message: str | None = None,
+    ) -> str:
+        """``ALTER TABLE ... ADD COLUMN`` as a SCHEMA UPDATE (architect, 2026-12-07).
+
+        Writes a new schema with `add` appended (fresh field ids from
+        ``next-field-id``) and publishes it by a snapshot over the SAME files
+        (`_publish_schema_only`). No data file and no manifest is written: files
+        written before this lack the columns and readers NULL-fill them. Their
+        manifest rows carry no statistics for the new field ids, which read as
+        unknown - never a wrong prune or a wrong answer.
+
+        Returns the new schema id. Raises ValueError for a name already in the
+        schema, SnapshotRaceError if the schema moved meanwhile (nothing published).
+        """
+        if not add:
+            raise ValueError("add_dataset_columns was given no columns to add")
+        if isinstance(identifier, (tuple, list)):
+            collection, dataset_name = identifier[0], identifier[1]
+        else:
+            collection, dataset_name = identifier.split(".")
+
+        sid, base_schema_id, next_field_id = self._evolve_schema(
+            collection,
+            dataset_name,
+            add=add,
+            drop=[],
+            rename={},
+            retype={},
+            author=author,
+            publish=False,
+        )
+        names = [c.get("name") for c in add]
+        snapshot = self._publish_schema_only(
+            collection,
+            dataset_name,
+            sid,
+            base_schema_id,
+            next_field_id,
+            author,
+            commit_message or f"add column {', '.join(names)}",
+        )
+
+        emit_audit(
+            "alter_schema",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            added=names,
+            dropped=[],
+            renamed={},
+            retyped=[],
+            snapshot_id=None if snapshot is None else snapshot.snapshot_id,
+        )
+        return sid
 
     def declare_embedding_column(
         self,
@@ -9468,32 +9582,19 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             publish=False,
         )
 
-        from .exceptions import SnapshotRaceError
-
         # Readers resolve columns from the head snapshot's `schema_id`, so the
         # schema is published by a snapshot over the same files: pointer,
-        # schema id and properties in ONE conditional document write. A dataset
-        # with no snapshot yet has nothing to re-point, and takes the pointer
-        # and properties by a plain update instead.
-        dataset = self.load_dataset(f"{collection}.{dataset_name}")
-        if dataset.metadata.current_schema_id != base_schema_id:
-            raise SnapshotRaceError(
-                f"{collection}.{dataset_name}'s schema moved while the embedding column "
-                f"was being declared (from {base_schema_id} to "
-                f"{dataset.metadata.current_schema_id}). Nothing was published; "
-                "declare it again."
-            )
-        snapshot = dataset.commit_schema_only(
+        # schema id and properties in ONE conditional document write.
+        snapshot = self._publish_schema_only(
+            collection,
+            dataset_name,
             sid,
-            author=author,
+            base_schema_id,
+            next_field_id,
+            author,
+            f"declare embedding column {column_name} on {source_column}",
             properties=properties,
-            commit_message=f"declare embedding column {column_name} on {source_column}",
         )
-        if snapshot is None:
-            update = {"current-schema-id": sid, "next-field-id": next_field_id}
-            for name, value in properties.items():
-                update[f"properties.{name}"] = value
-            self._dataset_doc_ref(collection, dataset_name).update(update)
 
         emit_audit(
             "declare_embedding_column",

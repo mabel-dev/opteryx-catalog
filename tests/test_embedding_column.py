@@ -266,8 +266,9 @@ def test_declare_on_a_written_dataset_takes_a_schema_snapshot_over_the_same_mani
 
     # The pointer is NOT moved by a bare update: the commit's own document write
     # carries it, with the new snapshot and both properties, conditional on the
-    # head snapshot the declaration was built against.
-    assert dataset_ref.updated is None
+    # head snapshot the declaration was built against. The only bare update is the
+    # field-id counter, advanced before the commit (which carries the stored one).
+    assert dataset_ref.updated == {"next-field-id": 4}
     [snap] = store.snapshots
     [saved] = store.saved
     assert saved == {
@@ -313,7 +314,8 @@ def test_declare_refuses_when_the_schema_moved_underneath_it():
 
     with pytest.raises(SnapshotRaceError):
         _declare(catalog)
-    assert dataset_ref.updated is None
+    # Nothing published; the counter alone advanced (skipping an id is harmless).
+    assert dataset_ref.updated == {"next-field-id": 4}
     assert catalog.loaded.catalog.saved == []
 
 

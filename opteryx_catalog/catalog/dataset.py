@@ -59,8 +59,12 @@ MAX_ANCESTOR_WALK = 200
 
 # Commits an append may be rebased over (`SimpleDataset._rebase_onto_current`): they add
 # rows or change no rows - compaction rewrites files, statistics-refresh touches only
-# statistics. Anything not listed keeps the race (architect, 2026-11-03).
-REBASE_SAFE_OPERATIONS = frozenset({"append", "add-files", "compact", "statistics-refresh"})
+# statistics. Anything not listed keeps the race (architect, 2026-11-03). A `schema`
+# commit changes no rows; it is passed only when the schema it published merely ADDED
+# columns (`_schema_only_adds_columns`, architect 2026-12-07).
+REBASE_SAFE_OPERATIONS = frozenset(
+    {"append", "add-files", "compact", "statistics-refresh", "schema"}
+)
 
 # add_files tries its commit this many times: the first, then a rebase per race lost.
 ADD_FILES_COMMIT_ATTEMPTS = 3
@@ -524,6 +528,20 @@ class RelationSchema:
 
     name: str
     columns: list
+
+
+def _schema_only_adds_columns(old, new) -> bool:
+    """Whether `new` is `old` with columns appended: every column of `old` is in `new`
+    with the same field id, name and type. False when either is unknown or `old` has
+    a column with no field id - then nothing can be proven."""
+    if old is None or new is None or any(c.id is None for c in old.columns):
+        return False
+
+    def shape(c):
+        return (c.id, c.name, c.type, c.element_type, c.precision, c.scale)
+
+    kept = {shape(c) for c in new.columns}
+    return all(shape(c) in kept for c in old.columns)
 
 
 def relation_schema_from_stored(name: str, stored_columns) -> RelationSchema:
@@ -1890,10 +1908,15 @@ class SimpleDataset(Dataset):
     ):
         """Change the dataset's COLUMNS - ``ALTER TABLE ... ADD/DROP/RENAME/ALTER COLUMN``.
 
-        Every current data file is rewritten to the new shape and committed as a
-        new snapshot, so reads need to know nothing about schema generations:
-        by the time this returns, every file the dataset points at matches its
-        current schema.
+        ADD with no donor is a SCHEMA UPDATE (architect, 2026-12-07): a new
+        schema published by a snapshot over the same files
+        (`OpteryxCatalog.add_dataset_columns`). No file is touched, so a dataset's
+        files may lack columns its schema added - readers NULL-fill a column a
+        file does not hold, by name.
+
+        Every other change rewrites every current data file to the new shape and
+        commits it as a new snapshot, so after DROP, RENAME or a retype every file
+        the dataset points at matches its current schema.
 
         The rewrite does not decode the columns it is not changing. Parquet
         keeps the schema and the per-chunk byte offsets in a footer separate
@@ -1910,11 +1933,12 @@ class SimpleDataset(Dataset):
         Args:
             add: New columns, appended in order. Each is a stored-column dict
                 (``{"name", "type", "element-type", "precision", "scale"}``)
-                plus a ``"donor"``: a one-column, one-row parquet file carrying
-                that column's type and the value existing rows are filled with
-                (a null row means fill with NULL). Donors are built by the
-                query engine, which owns the type vocabulary; the catalog only
-                forwards them.
+                plus, only when existing rows are filled with a non-null value,
+                a ``"donor"``: a one-column, one-row parquet file carrying that
+                column's type and the fill value. Donors are built by the query
+                engine, which owns the type vocabulary; the catalog only forwards
+                them. With no donor on any added column (and nothing else to
+                change) no file is written at all.
             drop: Column names to remove. Their pages are not carried over at
                 all - the rewrite is a compaction that happens to drop a column.
             rename: ``{old_name: new_name}``. Touches no data whatsoever.
@@ -1933,12 +1957,33 @@ class SimpleDataset(Dataset):
             AddFilesReadError: If a data file cannot be read to rewrite it.
 
         Note:
-            The schema document and the snapshot are two writes, and the
-            catalog has no transaction spanning them. Between them the dataset
-            names the new columns while its current snapshot still lists the
-            old files. The window is one Firestore round trip; it is called out
-            here rather than papered over.
+            On the rewrite path the schema document and the snapshot are two
+            writes, and the catalog has no transaction spanning them. Between
+            them the dataset names the new columns while its current snapshot
+            still lists the old files. The window is one Firestore round trip;
+            it is called out here rather than papered over. The schema-update
+            path has no such window: pointer and schema move in one write.
         """
+        if author is None:
+            raise ValueError("author must be provided when altering columns")
+        add = [dict(c) for c in (add or [])]
+        drop = list(drop or [])
+        rename = dict(rename or {})
+        retype = {k: dict(v) for k, v in (retype or {}).items()}
+        if not (add or drop or rename or retype):
+            raise ValueError("alter_columns was given no changes to make")
+        if self.catalog is None:
+            raise ValueError("alter_columns needs an attached catalog to record the schema")
+
+        # ADD with nothing to write into the files is a schema update: no file is
+        # touched, and older files read the column as NULL.
+        if add and not (drop or rename or retype) and all("donor" not in c for c in add):
+            # Published on a freshly loaded copy (it may retry over other commits),
+            # so this object's metadata is stale afterwards: load the dataset again.
+            return self.catalog.add_dataset_columns(
+                self.identifier, add, author=author, commit_message=commit_message
+            )
+
         from rugo import parquet as _rugo_parquet
 
         # A rugo without the patcher cannot do this at all. Saying so beats the
@@ -1950,17 +1995,6 @@ class SimpleDataset(Dataset):
                 "Cannot alter columns: this deployment's rugo has no "
                 "parquet.patch_columns. Upgrade rugo."
             )
-
-        if author is None:
-            raise ValueError("author must be provided when altering columns")
-        add = [dict(c) for c in (add or [])]
-        drop = list(drop or [])
-        rename = dict(rename or {})
-        retype = {k: dict(v) for k, v in (retype or {}).items()}
-        if not (add or drop or rename or retype):
-            raise ValueError("alter_columns was given no changes to make")
-        if self.catalog is None:
-            raise ValueError("alter_columns needs an attached catalog to record the schema")
 
         # Donors describe the FILES; everything else describes the SCHEMA. Split
         # them here so each half is handed only what it can act on.
@@ -2430,7 +2464,10 @@ class SimpleDataset(Dataset):
     def _rebase_onto_current(self) -> bool:
         """Re-read the dataset and take its current snapshot as this commit's parent - only
         when every commit that landed since the one this was built against is an append or
-        changes no rows (`REBASE_SAFE_OPERATIONS`), and the schema has not moved.
+        changes no rows (`REBASE_SAFE_OPERATIONS`), and the schema has not moved - or moved
+        only by ADDING columns, which leaves every field id this commit's manifest rows are
+        keyed by in place; its files lack the added columns and read them as NULL, and the
+        rebased snapshot names the new schema (architect, 2026-12-07).
 
         Appends commute with those: a reader of the rebased commit sees exactly the rows
         the winner published plus this commit's. Anything else (an overwrite, a truncate, a
@@ -2441,7 +2478,8 @@ class SimpleDataset(Dataset):
         built_against = self._expected_current_snapshot_id
         fresh = self.catalog.load_dataset(self.identifier)
         if fresh.metadata.current_schema_id != self.metadata.current_schema_id:
-            return False
+            if not _schema_only_adds_columns(self.schema(), fresh.schema()):
+                return False
         sid = fresh.metadata.current_snapshot_id
         for _ in range(MAX_ANCESTOR_WALK):
             if sid == built_against:

@@ -155,3 +155,70 @@ def test_two_lost_races_then_a_commit():
     ds.add_files(["mem://data/f2.parquet"], author="tester")
 
     assert catalog.snapshots[catalog.stored.current_snapshot_id].summary["total-records"] == 5
+
+
+# --- a schema commit that only ADDED columns (architect, 2026-12-07) -----------
+
+_BASE = [
+    {"id": 1, "name": "a", "type": "INT64"},
+    {"id": 2, "name": "b", "type": "INT64"},
+]
+
+
+def _with_schemas(schemas):
+    """The dataset of `_dataset_with_one_file`, with its schema documents readable
+    (`SimpleDataset.schema` reads a non-current one from the catalog)."""
+    from test_embedding_column import _Collection
+    from test_embedding_column import _DocRef
+
+    ds, catalog, mapping = _dataset_with_one_file()
+    docs = _Collection(docs={sid: _DocRef(data={"columns": cols}) for sid, cols in schemas.items()})
+    ref = _DocRef(data={}, subcollections={"schemas": docs})
+    catalog._dataset_doc_ref = lambda collection, name: ref
+    catalog.stored.current_schema_id = "sc1"
+    ds.metadata.current_schema_id = "sc1"
+    return ds, catalog, mapping
+
+
+def _evolve_to(schema_id):
+    def interloper(catalog):
+        _land("schema")(catalog)
+        head = catalog.snapshots[catalog.stored.current_snapshot_id]
+        head.schema_id = schema_id
+        catalog.stored.current_schema_id = schema_id
+
+    return interloper
+
+
+def test_an_append_rebases_over_a_schema_commit_that_only_added_columns():
+    ds, catalog, _ = _with_schemas(
+        {"sc1": _BASE, "sc2": _BASE + [{"id": 3, "name": "c", "type": "VARCHAR"}]}
+    )
+    catalog.interlopers = [_evolve_to("sc2")]
+
+    ds.add_files(["mem://data/f2.parquet"], author="tester")
+
+    head = catalog.snapshots[catalog.stored.current_snapshot_id]
+    assert head.operation_type == "add-files"
+    assert catalog.snapshots[head.parent_snapshot_id].operation_type == "schema"
+    # The rebased commit names the NEW schema - not a revert to the one it was built under.
+    assert head.schema_id == "sc2"
+    assert catalog.stored.current_schema_id == "sc2"
+    assert head.summary["total-records"] == 5
+
+
+@pytest.mark.parametrize(
+    "evolved",
+    [
+        [{"id": 1, "name": "a", "type": "INT64"}],  # dropped b
+        [{"id": 1, "name": "a", "type": "INT64"}, {"id": 2, "name": "z", "type": "INT64"}],  # renamed
+        [{"id": 1, "name": "a", "type": "INT64"}, {"id": 2, "name": "b", "type": "VARCHAR"}],  # retyped
+        [{"id": 1, "name": "a", "type": "INT64"}, {"id": 4, "name": "b", "type": "INT64"}],  # re-id'd
+    ],
+)
+def test_an_append_keeps_the_race_over_a_schema_change_that_is_not_only_additive(evolved):
+    ds, catalog, _ = _with_schemas({"sc1": _BASE, "sc2": evolved})
+    catalog.interlopers = [_evolve_to("sc2")]
+
+    with pytest.raises(SnapshotRaceError):
+        ds.add_files(["mem://data/f2.parquet"], author="tester")

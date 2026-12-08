@@ -102,6 +102,10 @@ class _FakeCatalog:
         }
         return "schema-2"
 
+    def add_dataset_columns(self, identifier, add, author=None, commit_message=None):
+        self.added = {"identifier": identifier, "add": add, "author": author}
+        return "schema-added"
+
     def write_parquet_manifest(self, snapshot_id, entries, dataset_location):
         self.manifests.append(entries)
         return f"{dataset_location}/metadata/manifest-{snapshot_id}.parquet"
@@ -384,13 +388,33 @@ def test_a_call_with_no_changes_is_refused(dataset):
         ds.alter_columns(author="alice")
 
 
-def test_an_add_without_a_donor_is_refused(dataset):
-    """The donor is the only thing that says what type the new column is and
-    what goes in it - there is nothing sensible to assume."""
+def test_an_add_without_a_donor_is_a_schema_update(dataset):
+    """No donor means nothing to write into the files: the catalog publishes a new
+    schema over the same files and NO file is read or written (architect,
+    2026-12-07)."""
+    ds, store, catalog, _paths, committed = dataset
+    before = dict(store)
+
+    sid = ds.alter_columns(add=[{"name": "flag", "type": "BOOL"}], author="alice")
+
+    assert sid == "schema-added"
+    assert catalog.added == {
+        "identifier": "coll.tbl",
+        "add": [{"name": "flag", "type": "BOOL"}],
+        "author": "alice",
+    }
+    assert catalog.altered is None
+    assert committed == {}
+    assert store == before
+
+
+def test_an_add_without_a_donor_alongside_another_change_is_refused(dataset):
+    """Only a pure ADD is a schema update; mixed with a change that rewrites the
+    files, the added column still needs its donor to be written into them."""
     ds, _store, _catalog, _paths, _committed = dataset
 
     with pytest.raises(ValueError, match="no donor"):
-        ds.alter_columns(add=[{"name": "flag", "type": "BOOL"}], author="alice")
+        ds.alter_columns(add=[{"name": "flag", "type": "BOOL"}], drop=["label"], author="alice")
 
 
 def test_a_retype_without_a_donor_is_refused(dataset):
