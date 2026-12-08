@@ -69,6 +69,11 @@ REBASE_SAFE_OPERATIONS = frozenset(
 # add_files tries its commit this many times: the first, then a rebase per race lost.
 ADD_FILES_COMMIT_ATTEMPTS = 3
 
+# compaction_commit tries its commit this many times: the first, then one rebuild on the
+# new head if it loses the pointer swap. Once, not add_files' three: a compaction that
+# loses twice is on a table busy enough that the next pass will find it again.
+COMPACTION_COMMIT_ATTEMPTS = 2
+
 logger = logging.getLogger(__name__)
 
 
@@ -3221,9 +3226,13 @@ class SimpleDataset(Dataset):
         files before calling and only the caller knows how to remove them; a
         silent None would leave them orphaned, which is exactly how the previous
         compactor leaked one output per timed-out pass.
+
+        A head that moved since ``baseline_snapshot_id`` (the snapshot the pass was
+        planned against) is committed over when every commit since added rows or changed
+        none (`_compaction_may_rebase_over`), and refused otherwise. A lost pointer swap
+        is rebuilt on the new head once, under the same check (COMPACTION_COMMIT_ATTEMPTS).
         """
         entries = self._manifest_entries(entries, manifest, "compaction_commit")
-        from opteryx_catalog.exceptions import CompactionInvariantError
 
         if author is None:
             raise ValueError("author must be provided when compacting a dataset")
@@ -3231,18 +3240,111 @@ class SimpleDataset(Dataset):
         retired = {path for path in (retired_files or []) if path}
         if not retired:
             raise ValueError("compaction_commit retires no files; nothing to replace")
+        if entries is not None and files is not None:
+            raise ValueError("compaction_commit takes entries OR files, not both")
+
+        for attempt in range(1, COMPACTION_COMMIT_ATTEMPTS + 1):
+            snap, new_entries, replaced = self._stage_compaction(
+                retired,
+                author=author,
+                baseline_snapshot_id=baseline_snapshot_id,
+                commit_message=commit_message,
+                agent=agent,
+                entries=entries,
+                files=files,
+            )
+            try:
+                self._publish(snap)
+                break
+            except SnapshotRaceError:
+                if attempt == COMPACTION_COMMIT_ATTEMPTS:
+                    raise
+            # Lost the pointer swap to a commit that landed after this was staged. Rebuild
+            # once on the new head, checked exactly as a moved baseline is: the head this
+            # attempt was built on becomes the baseline. The entries built the first time
+            # are reused, so the outputs are never read back twice.
+            baseline_snapshot_id = self._expected_current_snapshot_id
+            self._metadata = self.catalog.load_dataset(self.identifier).metadata
+            self._expected_current_snapshot_id = _NO_SNAPSHOT_EXPECTATION
+            entries, files = new_entries, None
+
+        self._emit_audit(
+            "compact",
+            author=author,
+            snapshot_id=snap.snapshot_id,
+            files_added=len(new_entries),
+            files_removed=len(replaced),
+            bytes_added=snap.summary["added-files-size"],
+            bytes_removed=snap.summary["deleted-files-size"],
+            records_added=snap.summary["added-records"],
+            records_removed=snap.summary["deleted-records"],
+        )
+        self._after_commit(author, snap)
+        return snap
+
+    def _compaction_may_rebase_over(self, baseline_snapshot_id: int) -> bool:
+        """Whether a compaction planned against `baseline_snapshot_id` may commit on the
+        current head instead.
+
+        The mirror of an append's rebase (`_rebase_onto_current`), and the same list:
+        every commit since the baseline must add rows or change none
+        (`REBASE_SAFE_OPERATIONS`), and the schema may have moved only by ADDING columns
+        - the compacted files lack them and read them as NULL, as an appended file would.
+        A streaming table takes an append every minute or so, and refusing on any moved
+        head meant its compaction lost that race on most passes (opteryx.fleet.metrics,
+        2026-12-08: three of four).
+
+        Being allowed over the commits is half of it. `_stage_compaction` still requires
+        every retired file to be in the CURRENT manifest (a compaction in between that
+        took one is refused there) and balances the row count against the current
+        manifest's live rows (a delete in between could not get past it either, though
+        this walk refuses one first).
+        """
+        sid = self.metadata.current_snapshot_id
+        for _ in range(MAX_ANCESTOR_WALK):
+            if sid == baseline_snapshot_id:
+                break
+            snap = self.snapshot(sid) if sid is not None else None
+            if snap is None or snap.operation_type not in REBASE_SAFE_OPERATIONS:
+                return False
+            sid = snap.parent_snapshot_id
+        else:
+            return False
+        base = self.snapshot(baseline_snapshot_id)
+        if base is None:
+            return False
+        if base.schema_id != self.metadata.current_schema_id:
+            return _schema_only_adds_columns(self.schema(base.schema_id), self.schema())
+        return True
+
+    def _stage_compaction(
+        self,
+        retired: set,
+        *,
+        author: str,
+        baseline_snapshot_id: int | None,
+        commit_message: str | None,
+        agent: str,
+        entries: list | None,
+        files: Iterable[str] | None,
+    ):
+        """Build compaction's snapshot on the current head - manifest written, snapshot
+        appended and the pointer advanced on `self.metadata` - without persisting it.
+        Returns the snapshot, the output entries and the manifest entries they replace."""
+        from opteryx_catalog.exceptions import CompactionInvariantError
 
         prev = self.snapshot(None)
         if prev is None:
             raise CompactionInvariantError("cannot compact a dataset with no committed snapshot")
 
-        # A writer landing between planning and here would have its commit erased
-        # by a manifest that never saw it. `_persist_metadata` is conditional on
-        # the parent pointer and would refuse the write anyway; this refuses
-        # BEFORE the caller's outputs are counted as progress.
+        # A commit that landed between planning and here is one the outputs never saw. One
+        # that only added rows (or changed none) is carried forward untouched; anything
+        # else may have removed rows the pass read, so the pass refuses BEFORE its outputs
+        # are counted as progress.
         if (
             baseline_snapshot_id is not None
             and self.metadata.current_snapshot_id != baseline_snapshot_id
+            and not self._compaction_may_rebase_over(baseline_snapshot_id)
         ):
             raise CompactionInvariantError(
                 "dataset changed during compaction; refusing to overwrite a concurrent commit"
@@ -3263,8 +3365,6 @@ class SimpleDataset(Dataset):
             )
 
         existing = {e.get("file_path") for e in retained if e.get("file_path")}
-        if entries is not None and files is not None:
-            raise ValueError("compaction_commit takes entries OR files, not both")
         if entries is not None:
             new_entries = self._entries_from_prebuilt(list(entries), existing)
         else:
@@ -3333,21 +3433,7 @@ class SimpleDataset(Dataset):
         self._stamp_provenance(snap, read_sources, produced_by)
         self.metadata.snapshots.append(snap)
         self._advance_current_snapshot(snapshot_id)
-        self._publish(snap)
-
-        self._emit_audit(
-            "compact",
-            author=author,
-            snapshot_id=snapshot_id,
-            files_added=len(new_entries),
-            files_removed=len(replaced),
-            bytes_added=added_size,
-            bytes_removed=removed_size,
-            records_added=rows_out,
-            records_removed=live_in,
-        )
-        self._after_commit(author, snap)
-        return snap
+        return snap, new_entries, replaced
 
     def merge_commit(
         self,
