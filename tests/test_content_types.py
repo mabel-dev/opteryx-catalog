@@ -34,8 +34,11 @@ def _key(value: tuple, elements: tuple | None = None) -> int:
     return (value_mask << 32) | element_mask
 
 
-def _profile(counts: dict, list_values=0, list_elements=0, element_bytes=0, version=None):
+def _profile(
+    counts: dict, list_values=0, list_elements=0, element_bytes=0, version=None, sketch=()
+):
     out = [ct.VERSION if version is None else version, list_values, list_elements, element_bytes]
+    out += [len(sketch), *sorted(sketch)]
     for key in sorted(counts):
         out += [key, counts[key]]
     return out
@@ -80,15 +83,52 @@ def test_profiles_sum_and_round_trip():
         None,
         [],
         [ct.VERSION, 0, 0],
-        [ct.VERSION, 0, 0, 0, 5],
-        [ct.VERSION + 1, 0, 0, 0],
-        ["x", 0, 0, 0],
+        [ct.VERSION, 0, 0, 0, 0, 5],
+        [ct.VERSION, 0, 0, 0, 3, 1, 2],
+        [ct.VERSION, 0, 0, 0, -1],
+        [ct.VERSION, 0, 0, 0, 33, *range(33)],
+        [ct.VERSION + 1, 0, 0, 0, 0],
+        [1, 0, 0, 0, 5, 1],
+        ["x", 0, 0, 0, 0],
     ],
 )
 def test_a_missing_malformed_or_foreign_profile_is_refused(profile):
     total = ct.ProfileSum()
     assert not total.add(profile)
     assert total.value_count == 0
+
+
+def test_sketches_merge_as_the_smallest_distinct_hashes():
+    a = _profile({0: 40}, sketch=range(0, 40, 2)[:20])
+    b = _profile({0: 40}, sketch=range(1, 41, 2)[:20])
+    total = _sum(a, b, a)
+    assert total.sketch == list(range(32))
+    assert _sum(total.profile()).sketch == total.sketch
+
+
+def test_the_element_count_and_its_distinct_count():
+    # 10 plain values and 2 lists of 3 elements: 16 elements, 5 distinct
+    total = _sum(
+        _profile(
+            {0: 10, _key(("comma_list",), ()): 2},
+            list_values=2,
+            list_elements=6,
+            element_bytes=30,
+            sketch=[11, 22, 33, 44, 55],
+        )
+    )
+    result = ct.classify(total)
+    assert result["list_element_count"] == 16
+    assert result["list_element_distinct_count"] == 5
+    assert result["list_element_distinct_exact"] is True
+
+
+def test_a_full_sketch_is_an_estimate():
+    # 32 hashes spread evenly below 2**63 / 1000: about 31,000 distinct
+    step = (1 << 63) // 1000 // 32
+    result = ct.classify(_sum(_profile({0: 50_000}, sketch=[step * (i + 1) for i in range(32)])))
+    assert result["list_element_distinct_exact"] is False
+    assert 30_000 < result["list_element_distinct_count"] < 32_000
 
 
 # ---------------------------------------------------------------- classify
@@ -321,6 +361,23 @@ def test_real_cwe_lists():
     assert result["content_type"] == "cwe"
     assert result["list_delimiter"] == ","
     assert result["list_share"] == 0.5
+    # CWE-79 x2, CWE-89, CWE-787, CWE-125, CWE-20: 6 elements, 5 distinct
+    assert result["list_element_count"] == 6
+    assert (result["list_element_distinct_count"], result["list_element_distinct_exact"]) == (
+        5,
+        True,
+    )
+
+
+@native
+def test_real_names_are_comma_lists_of_distinct_elements():
+    """The "Last, First" false positive: a comma list, but nearly every element is new."""
+    names = [f"Surname{i}, Given{i}" for i in range(2000)]
+    result = _classify_values(names)
+    assert result["list_delimiter"] == ","
+    assert result["list_element_count"] == 4000
+    assert result["list_element_distinct_exact"] is False
+    assert 2500 < result["list_element_distinct_count"] < 6500
 
 
 @native

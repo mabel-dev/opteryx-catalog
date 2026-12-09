@@ -14,6 +14,13 @@ Bit i is `PATTERNS[i]`. The counts are stored on the manifest entry
 (`content_profiles`, one flat int list per column - see `profile_column`) and
 are ADDITIVE: row groups, files and snapshots merge by summing.
 
+ELEMENTS. Every value is also taken apart into elements - a list value's
+elements, any other value as one element - each trimmed of spaces, and the
+profile keeps the SKETCH_SIZE smallest distinct element hashes (KMV). Sketches
+merge by keeping the smallest SKETCH_SIZE of the union, so the distinct
+element count merges across files too: exact while fewer than SKETCH_SIZE
+distinct elements were seen, estimated (about 18% standard error) above.
+
 READ TIME. `classify` turns the merged counts into a content type, a list
 delimiter, and the share of values behind each. The thresholds live here, not
 in the data, so they can change without rewriting anything.
@@ -37,7 +44,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-VERSION = 1
+# 1: masks and list counts. 2: adds the element sketch.
+VERSION = 2
+
+# Hashes kept in the element sketch; the kernel's kSketchSize.
+SKETCH_SIZE = 32
 
 _HEX4 = rb"[0-9a-fA-F]{1,4}"
 
@@ -95,8 +106,9 @@ _SPLITS = [(BIT[name], ord(delim)) for name, delim in LIST_DELIMITERS]
 _NO_SPLIT_MASK = sum(1 << BIT[name] for name in NO_SPLIT)
 _MASK32 = 0xFFFFFFFF
 
-# A profile is [VERSION, list_values, list_elements, element_bytes, key, count, ...]:
-_HEADER = 4
+# A profile is [VERSION, list_values, list_elements, element_bytes, sketch_len,
+# hash * sketch_len, key, count, ...]:
+_HEADER = 5
 
 _UNSET: Any = object()
 _set_blob: Any = _UNSET
@@ -119,18 +131,22 @@ def set_blob() -> bytes | None:
 def profile_column(vec: Any) -> list[int]:
     """One string vector's profile, or [] when this process cannot compute one.
 
-    Layout: ``[VERSION, list_values, list_elements, element_bytes, key0,
-    count0, key1, count1, ...]`` where ``key = (value_mask << 32) |
-    element_mask`` and keys ascend. Masks hold at most 31 bits, so every key
-    fits a signed 64-bit integer.
+    Layout: ``[VERSION, list_values, list_elements, element_bytes,
+    sketch_len, hash0 .. hash(sketch_len-1), key0, count0, key1, count1,
+    ...]`` where the hashes ascend (the element sketch), ``key = (value_mask
+    << 32) | element_mask`` and keys ascend. Masks hold at most 31 bits and
+    hashes 63, so every member fits a signed 64-bit integer.
     """
     blob = set_blob()
     if blob is None or not hasattr(vec, "pattern_profile"):
         return []
-    counts, list_values, list_elements, element_bytes = vec.pattern_profile(
-        blob, _SPLITS, _NO_SPLIT_MASK
-    )
-    out = [VERSION, int(list_values), int(list_elements), int(element_bytes)]
+    result = vec.pattern_profile(blob, _SPLITS, _NO_SPLIT_MASK)
+    if len(result) != 5:  # a kernel from before the element sketch
+        return []
+    counts, list_values, list_elements, element_bytes, sketch = result
+    sketch = sorted(int(h) for h in sketch)
+    out = [VERSION, int(list_values), int(list_elements), int(element_bytes), len(sketch)]
+    out.extend(sketch)
     for key in sorted(counts):
         out.append(int(key))
         out.append(int(counts[key]))
@@ -146,12 +162,13 @@ class ProfileSum:
         self.list_values = 0
         self.list_elements = 0
         self.element_bytes = 0
+        self.sketch: list[int] = []
 
     def add(self, profile: Iterable[int] | None) -> bool:
         """Fold one profile in. False - and nothing folded - when it is
         missing, malformed, or of another version."""
         values = list(profile or ())
-        if len(values) < _HEADER or (len(values) - _HEADER) % 2:
+        if len(values) < _HEADER:
             return False
         try:
             values = [int(v) for v in values]
@@ -159,10 +176,16 @@ class ProfileSum:
             return False
         if values[0] != VERSION:
             return False
+        sketch_len = values[4]
+        pairs = _HEADER + sketch_len
+        if not 0 <= sketch_len <= SKETCH_SIZE or pairs > len(values) or (len(values) - pairs) % 2:
+            return False
         self.list_values += values[1]
         self.list_elements += values[2]
         self.element_bytes += values[3]
-        for i in range(_HEADER, len(values), 2):
+        if sketch_len:
+            self.sketch = sorted(set(self.sketch).union(values[_HEADER:pairs]))[:SKETCH_SIZE]
+        for i in range(pairs, len(values), 2):
             self.counts[values[i]] = self.counts.get(values[i], 0) + values[i + 1]
         return True
 
@@ -173,10 +196,25 @@ class ProfileSum:
     def profile(self) -> list[int]:
         """Back to the stored layout."""
         out = [VERSION, self.list_values, self.list_elements, self.element_bytes]
+        out.append(len(self.sketch))
+        out.extend(self.sketch)
         for key in sorted(self.counts):
             out.append(key)
             out.append(self.counts[key])
         return out
+
+
+def sketch_cardinality(sketch: list[int]) -> tuple[int, bool]:
+    """Distinct elements from an element sketch: ``(count, is_exact)``.
+
+    Below SKETCH_SIZE hashes the sketch holds every distinct element seen, so
+    the count is exact. Full, it is the KMV estimate over the 63-bit hash
+    range: (k - 1) * 2**63 / (largest kept hash + 1).
+    """
+    k = len(sketch)
+    if k < SKETCH_SIZE:
+        return k, True
+    return int((k - 1) * (1 << 63) / (max(sketch) + 1)), False
 
 
 def classify(total: ProfileSum) -> dict:
@@ -195,6 +233,10 @@ def classify(total: ProfileSum) -> dict:
     - ``list_element_avg_bytes``: mean trimmed bytes per element of the list
       values, when there are any.
     - ``content_shares``: {type: share} for every TYPES entry with any match.
+    - ``list_element_count``: elements over all values - each list value's
+      elements, plus one per other value.
+    - ``list_element_distinct_count`` / ``list_element_distinct_exact``: the
+      distinct elements among them, from the sketch; exact or an estimate.
     """
     values = total.value_count
     if values <= 0:
@@ -209,6 +251,8 @@ def classify(total: ProfileSum) -> dict:
         matched = sum(c for key, c in total.counts.items() if (key & _MASK32) & bit)
         if matched:
             shares[name] = _share(matched)
+
+    distinct, exact = sketch_cardinality(total.sketch)
 
     content_type = None
     best = 0.0
@@ -240,4 +284,7 @@ def classify(total: ProfileSum) -> dict:
             round(total.element_bytes / total.list_elements, 3) if total.list_elements else None
         ),
         "content_shares": shares,
+        "list_element_count": total.list_elements + values - total.list_values,
+        "list_element_distinct_count": distinct,
+        "list_element_distinct_exact": exact,
     }
