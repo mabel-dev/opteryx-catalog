@@ -211,6 +211,60 @@ def _is_text_type(type_name: str) -> bool:
     return (type_name or "").upper().strip().startswith(_TEXT_FAMILIES)
 
 
+# The families whose manifest `min_lengths`/`max_lengths` are value lengths in
+# bytes: the writer fills them from `Vector.char_class_stats()` for VARCHAR,
+# NVARCHAR and VARBINARY only. VARIANT is left out (its lengths are not
+# written as value lengths), and so is ARRAY, whose "length" is an element
+# count - a different statistic.
+_BYTE_LENGTH_FAMILIES = ("VARCHAR", "NVARCHAR", "CHAR", "STRING", "VARBINARY", "BLOB")
+
+
+def _has_byte_lengths(type_name: str | None) -> bool:
+    """Whether a column of this stored type carries value lengths in the manifest."""
+    return (type_name or "").upper().strip().startswith(_BYTE_LENGTH_FAMILIES)
+
+
+def _merge_file_lengths(acc: dict, minls, maxls, cidx: int, file_rows: int, null_count) -> None:
+    """Fold one manifest entry's length range for one column into `acc`.
+
+    Merging is min of mins and max of maxes, so the answer is exact over the
+    files - an upper bound once rows are deleted, since a file's range is not
+    narrowed by its delete vector.
+
+    A file that contributes nothing is skipped rather than allowed to spoil
+    the answer: an empty file, and one whose every row is null for this column
+    (the writer records (0, 0) there, which would otherwise read as "the
+    shortest value is empty"). A file whose length lists are non-empty but end
+    before this column predates the column (schema evolution), so it holds no
+    values for it either.
+
+    Any other file without a length - a footer-only entry, an unreadable one,
+    a writer that never computed lengths - makes the merged range UNKNOWN,
+    because the longest value may be in exactly that file, and a maximum that
+    leaves it out would be a lie told as a bound.
+    """
+    if file_rows <= 0:
+        return
+    if null_count is not None and null_count >= file_rows:
+        return
+    if (
+        isinstance(maxls, (list, tuple))
+        and isinstance(minls, (list, tuple))
+        and maxls
+        and minls
+        and cidx >= len(maxls)
+        and cidx >= len(minls)
+    ):
+        return
+    min_len = _as_int(_at(minls, cidx))
+    max_len = _as_int(_at(maxls, cidx))
+    if min_len is None or max_len is None or min_len < 0 or max_len < min_len:
+        acc["lengths_known"] = False
+        return
+    acc["min_length"] = min_len if acc["min_length"] is None else min(acc["min_length"], min_len)
+    acc["max_length"] = max_len if acc["max_length"] is None else max(acc["max_length"], max_len)
+
+
 def _from_ordinal(value, type_name: str):
     """A stored ORDINAL min/max rendered back as the column's real value.
 
@@ -3906,7 +3960,15 @@ class SimpleDataset(Dataset):
                 "element_hashes": set(),
                 "element_mins": [],
                 "element_maxs": [],
+                # Text columns only: the shortest and longest value, in bytes.
+                # `lengths_known` goes False the moment one file that holds a
+                # value for this column has no length for it - see
+                # `_merge_file_lengths`.
+                "min_length": None,
+                "max_length": None,
+                "lengths_known": True,
             }
+        length_columns = {name for name in col_to_idx if _has_byte_lengths(column_types.get(name))}
 
         total_rows = 0
 
@@ -3926,6 +3988,9 @@ class SimpleDataset(Dataset):
             emv = ent.get("element_min_values") or []
             exv = ent.get("element_max_values") or []
             emks = ent.get("element_min_k_hashes") or []
+            minls = ent.get("min_lengths") or []
+            maxls = ent.get("max_lengths") or []
+            file_rows = _as_int(ent.get("record_count")) or 0
 
             for cname, cidx in col_to_idx.items():
                 # nulls
@@ -3988,6 +4053,10 @@ class SimpleDataset(Dataset):
                 column_bytes = _as_int(_at(col_sizes, cidx))
                 if column_bytes is not None:
                     stats[cname]["uncompressed_bytes"] += column_bytes
+
+                # value lengths (text columns)
+                if cname in length_columns:
+                    _merge_file_lengths(stats[cname], minls, maxls, cidx, file_rows, null_count)
 
         # Build results per column
         results: dict[str, dict] = {}
@@ -4082,6 +4151,15 @@ class SimpleDataset(Dataset):
             # string - so `min_display`/`max_display` were unreachable and every
             # text column described itself with no bound at all. The accumulator
             # went with this change; the ordinal is the source now.
+            # Shortest and longest value, in BYTES of the stored encoding (UTF-8
+            # for text), not characters: a byte count is never smaller than
+            # the character count, so it is a safe upper bound for anyone
+            # sizing a display. Absent - never 0 - when any file holding a
+            # value for this column carries no length for it.
+            if cname in length_columns and s["lengths_known"] and s["max_length"] is not None:
+                res["min_length"] = s["min_length"]
+                res["max_length"] = s["max_length"]
+
             if _is_text_type(column_type_name):
                 min_disp = _ordinal_text_prefix(global_min)
                 max_disp = _ordinal_text_prefix(global_max)
