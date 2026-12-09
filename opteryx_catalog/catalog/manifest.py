@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 
+from . import content_types
+
 NULL_FLAG = -(1 << 63)
 MIN_K_HASHES = 32
 HISTOGRAM_BINS = 32
@@ -104,6 +106,13 @@ class ParquetManifestEntry:
     # written. None on entries built before this existed: readers treat that as
     # unknown, never as zero.
     row_group_count: int | None = None
+    # Per-column content profile, VARCHAR/NVARCHAR/VARBINARY only: which of
+    # content_types.PATTERNS each value matches, counted by mask, as
+    # [version, list_values, list_elements, element_bytes, key, count, ...].
+    # Empty for other columns, for writers without tyran's pattern sets, and on
+    # every manifest written before this existed - "not computed", never
+    # "matches nothing". Additive across files. See catalog/content_types.py.
+    content_profiles: list[list[int]] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -129,6 +138,7 @@ class ParquetManifestEntry:
             "element_min_k_hashes": self.element_min_k_hashes,
             "distinct_counts": self.distinct_counts,
             "row_group_count": self.row_group_count,
+            "content_profiles": self.content_profiles,
         }
 
 
@@ -734,6 +744,7 @@ def build_parquet_manifest_entry_from_morsel(
     element_min_values: list = []
     element_max_values: list = []
     element_min_k_hashes: list = []
+    content_profiles: list = []
     uncompressed_size = 0
 
     for name in col_names:
@@ -769,6 +780,9 @@ def build_parquet_manifest_entry_from_morsel(
         element_min_values.append(col_element_min)
         element_max_values.append(col_element_max)
         element_min_k_hashes.append(col_element_min_k)
+        content_profiles.append(
+            content_types.profile_column(vec) if category in _STRING_CATEGORIES else []
+        )
 
         col_bytes = _column_nbytes_estimate(morsel, name, vec)
         column_uncompressed.append(col_bytes)
@@ -798,6 +812,7 @@ def build_parquet_manifest_entry_from_morsel(
         element_min_values=element_min_values,
         element_max_values=element_max_values,
         element_min_k_hashes=element_min_k_hashes,
+        content_profiles=content_profiles,
     )
 
     logger.debug(
@@ -987,6 +1002,10 @@ class ParquetManifestEntryAccumulator:
                 "element_min_k_candidates": [],
                 "element_min": None,
                 "element_max": None,
+                # String columns: summed per-row-group content profiles, and
+                # whether every row group had one (else the file gets none).
+                "content": content_types.ProfileSum(),
+                "content_ok": True,
             }
             for name in self._col_names
         }
@@ -1050,6 +1069,8 @@ class ParquetManifestEntryAccumulator:
                 acc["char_total_bytes"] += total_bytes
                 if length_range is not None:
                     self._fold_length(acc, length_range)
+                if acc["content_ok"]:
+                    acc["content_ok"] = acc["content"].add(content_types.profile_column(vec))
             elif category in _VARIABLE_WIDTH_CATEGORIES:
                 # ARRAY: no native length reduction - see _compute_column_stats.
                 lengths = [len(v) for v in vec.to_pylist() if v is not None]
@@ -1126,6 +1147,7 @@ class ParquetManifestEntryAccumulator:
         field_ids: list = []
         char_class_counts: list = []
         char_total_bytes_list: list = []
+        content_profiles: list = []
         element_min_values: list = []
         element_max_values: list = []
         element_min_k_hashes: list = []
@@ -1165,6 +1187,9 @@ class ParquetManifestEntryAccumulator:
             is_string = category in _STRING_CATEGORIES
             char_class_counts.append(acc["char_counts"] if is_string else [])
             char_total_bytes_list.append(acc["char_total_bytes"] if is_string else 0)
+            content_profiles.append(
+                acc["content"].profile() if is_string and acc["content_ok"] else []
+            )
             element_min_values.append(
                 NULL_FLAG if acc["element_min"] is None else acc["element_min"]
             )
@@ -1197,6 +1222,7 @@ class ParquetManifestEntryAccumulator:
             element_min_values=element_min_values,
             element_max_values=element_max_values,
             element_min_k_hashes=element_min_k_hashes,
+            content_profiles=content_profiles,
         )
 
 
@@ -1379,6 +1405,11 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         # How many row groups the data file holds. NULL - including on every
         # manifest written before this column existed - is UNKNOWN, never zero.
         "row_group_count": "INTEGER",
+        # Per-column content profile (catalog/content_types.py): which
+        # pattern-set patterns each string value matches, counted by mask.
+        # Empty for non-string columns and on every manifest written before
+        # this existed - "not computed", never "matches nothing".
+        "content_profiles": "ARRAY",
     }
 
     # Normalize entries to match the column set above:
@@ -1417,6 +1448,7 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         e.setdefault("element_max_values", [])
         e.setdefault("element_min_k_hashes", [])
         e.setdefault("distinct_counts", [])
+        e.setdefault("content_profiles", [])
         # delete_file_path is a nullable VARCHAR: None IS the "no deletes"
         # value, so setdefault only ensures the key exists for the writer.
         e.setdefault("delete_file_path", None)
@@ -1515,6 +1547,7 @@ _ARRAY_COLUMN_SHAPES = {
     "element_max_values": (False, 1),
     "element_min_k_hashes": (False, 2),
     "distinct_counts": (False, 1),
+    "content_profiles": (False, 2),
 }
 
 

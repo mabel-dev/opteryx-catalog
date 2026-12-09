@@ -22,6 +22,7 @@ from ..exceptions import SnapshotMissingError
 from ..exceptions import SnapshotRaceError
 from ..exceptions import SummaryInconsistencyError
 from ..resource_types import ResourceType
+from . import content_types
 from .manifest import ParquetManifestEntry
 from .manifest import ParquetManifestEntryAccumulator
 from .manifest import append_manifest_entries
@@ -263,6 +264,27 @@ def _merge_file_lengths(acc: dict, minls, maxls, cidx: int, file_rows: int, null
         return
     acc["min_length"] = min_len if acc["min_length"] is None else min(acc["min_length"], min_len)
     acc["max_length"] = max_len if acc["max_length"] is None else max(acc["max_length"], max_len)
+
+
+def _merge_file_profile(acc: dict, profiles, cidx: int, file_rows: int, null_count) -> None:
+    """Fold one manifest entry's content profile for one column into `acc`.
+
+    Profiles are counts, so merging is a sum (`content_types.ProfileSum`). The
+    same files are skipped as for lengths: empty, all-null for this column, or
+    from before the column existed. Any other file without a profile of the
+    current pattern-set version - written before profiles existed, by a writer
+    without tyran's pattern sets, or under another version - makes the
+    column's content type UNKNOWN: its values may be exactly the ones that
+    would change the answer.
+    """
+    if file_rows <= 0:
+        return
+    if null_count is not None and null_count >= file_rows:
+        return
+    if isinstance(profiles, (list, tuple)) and profiles and cidx >= len(profiles):
+        return
+    if not acc["content"].add(_at(profiles, cidx)):
+        acc["content_known"] = False
 
 
 def _from_ordinal(value, type_name: str):
@@ -3967,6 +3989,11 @@ class SimpleDataset(Dataset):
                 "min_length": None,
                 "max_length": None,
                 "lengths_known": True,
+                # Text columns only: summed content profiles, and whether
+                # every file holding a value had one. See
+                # `_merge_file_profile`.
+                "content": content_types.ProfileSum(),
+                "content_known": True,
             }
         length_columns = {name for name in col_to_idx if _has_byte_lengths(column_types.get(name))}
 
@@ -3990,6 +4017,7 @@ class SimpleDataset(Dataset):
             emks = ent.get("element_min_k_hashes") or []
             minls = ent.get("min_lengths") or []
             maxls = ent.get("max_lengths") or []
+            profiles = ent.get("content_profiles") or []
             file_rows = _as_int(ent.get("record_count")) or 0
 
             for cname, cidx in col_to_idx.items():
@@ -4057,6 +4085,7 @@ class SimpleDataset(Dataset):
                 # value lengths (text columns)
                 if cname in length_columns:
                     _merge_file_lengths(stats[cname], minls, maxls, cidx, file_rows, null_count)
+                    _merge_file_profile(stats[cname], profiles, cidx, file_rows, null_count)
 
         # Build results per column
         results: dict[str, dict] = {}
@@ -4159,6 +4188,13 @@ class SimpleDataset(Dataset):
             if cname in length_columns and s["lengths_known"] and s["max_length"] is not None:
                 res["min_length"] = s["min_length"]
                 res["max_length"] = s["max_length"]
+
+            # What the column holds (catalog/content_types.py): a content
+            # type, a list delimiter and the shares behind them. Absent when
+            # any file holding a value has no profile of the current
+            # pattern-set version.
+            if cname in length_columns and s["content_known"]:
+                res.update(content_types.classify(s["content"]))
 
             if _is_text_type(column_type_name):
                 min_disp = _ordinal_text_prefix(global_min)
