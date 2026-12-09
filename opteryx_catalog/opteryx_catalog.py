@@ -172,14 +172,12 @@ def _assert_can_own(principal: str | None, what: str, *, workspace: str | None =
     exactly the terms a task's trigger is. A caller that omits the argument
     gets the unexempted rule, so a path added later arrives strict by default.
 
-    There is no billable owner to demand. `public` is reserved:
-    `opteryx_access.checks.implicit_grants` caps every non-platform identity at
-    `reader` over `public.*` and answers from that pass without consulting
-    issued policies, and `validate_pattern` refuses to write a policy over the
-    workspace at all - so WRITE there is reachable only by the identities in
-    `PLATFORM_IDENTITIES`. Requiring a billable owner for a trigger whose task
-    writes `public` does not yield a safely-owned trigger; it yields one that
-    fails on every fire.
+    There is no billable owner to demand. `public` is the house's own
+    workspace: since opteryx-access 0.2.23 it is an ordinary workspace whose
+    maintainer, `xb500`, holds an issued owner policy over `public.*`, and no
+    customer account holds WRITE there. Requiring a billable owner for a
+    trigger whose task writes `public` does not yield a safely-owned trigger;
+    it yields one that fails on every fire.
 
     And the work is not unbilled. Maintaining public data is on the house, and
     that is already how it is metered: jobs.opteryx resolves an owner with no
