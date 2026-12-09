@@ -1,6 +1,6 @@
 """RENAME is metadata only: one Firestore transaction, no storage I/O.
 
-See RENAME_METADATA_ONLY_DESIGN.md. Everything here runs against an in-memory
+See docs/design/RENAME_METADATA_ONLY_DESIGN.md. Everything here runs against an in-memory
 Firestore keyed by document path, so "nothing left under the old path" and
 "the whole rename or none of it" are real assertions rather than mock calls.
 """

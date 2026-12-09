@@ -4,7 +4,7 @@ A copy of `opteryx.test.planets` with a merge-on-read delete sidecar: the data
 files are appended verbatim, then Pluto's row is deleted via
 `SimpleDataset.delete_rows()` — no data-file rewrite, the deletion lives in
 `metadata/deletes-<snapshot_id>.parquet` and the manifest's
-delete_file_path/deleted_record_count columns (see MOR_DELETES_DESIGN.md).
+delete_file_path/deleted_record_count columns (see docs/design/MOR_DELETES_DESIGN.md).
 
 The dataset is a live fixture for the engine's MOR read path: a scan must
 serve 8 planets, not 9, and `SELECT COUNT(*)` from the manifest must say 8.
@@ -15,8 +15,9 @@ designed compatibility behaviour); a locally-built opteryx-core shows 8.
 Usage:
     python scripts/setup_planets_with_deletes.py [--recreate]
 
-Credentials: uses GOOGLE_APPLICATION_CREDENTIALS if already set, else the
-mabeldev service-account key path used by the sibling repos.
+Credentials: application default credentials (GOOGLE_APPLICATION_CREDENTIALS
+or `gcloud auth application-default login`). The Firestore project comes from
+GCP_PROJECT_ID.
 """
 
 from __future__ import annotations
@@ -27,13 +28,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-DEFAULT_CREDENTIALS = "/Users/justin/mabel/mabeldev-b37f651c2916.json"
-
 WORKSPACE = "opteryx"
 SOURCE = "test.planets"
 TARGET = "test.planets_with_deletes"
 DELETE_NAMES = {"Pluto"}  # the rows to delete — one can always re-litigate Pluto
-AUTHOR = "justin.joyce@joocer.com"
+AUTHOR = os.environ.get("OPTERYX_AUTHOR", "setup_planets_with_deletes")
 
 
 def _read_file_morsel(io, file_path: str):
@@ -70,14 +69,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    os.environ.setdefault("GOOGLE_APPLICATION_CREDENTIALS", DEFAULT_CREDENTIALS)
-
     from opteryx_catalog import OpteryxCatalog
     from opteryx_catalog.exceptions import DatasetAlreadyExists
 
     catalog = OpteryxCatalog(
         workspace=WORKSPACE,
-        firestore_project="mabeldev",
+        firestore_project=os.environ["GCP_PROJECT_ID"],
         firestore_database="catalogs",
         gcs_bucket="opteryx_data",
     )

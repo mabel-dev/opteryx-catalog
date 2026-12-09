@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Register the staged sample bundles as datasets in the `samples` workspace.
 
-FORKS_DESIGN.md S9. The bundles are already in storage - `generate_tpch_samples.py`
+docs/design/FORKS_DESIGN.md S9. The bundles are already in storage - `generate_tpch_samples.py`
 put them there - and this is the step that makes them CATALOG DATASETS, which is
 what `CREATE TABLE ... CLONE` needs: a fork borrows its upstream's manifest, so
 the upstream has to have one.

@@ -195,7 +195,7 @@ def main() -> None:
     parser.add_argument(
         "--dataset", required=True, help="e.g. github.events (or 'events' with --collection public)"
     )
-    parser.add_argument("--env-file", default="/Users/justin/Nextcloud/opteryx-core/.env")
+    parser.add_argument("--env-file", default=".env", help="dotenv file with catalog credentials")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--dry-run", action="store_true", help="rewrite in memory + verify, do not upload"

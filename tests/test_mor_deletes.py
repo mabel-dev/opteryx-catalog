@@ -1,6 +1,6 @@
 """Merge-on-read deletes: bitmap encoding, sidecar IO, and the commit paths.
 
-See catalog/deletes.py and MOR_DELETES_DESIGN.md.
+See catalog/deletes.py and docs/design/MOR_DELETES_DESIGN.md.
 """
 
 import copy

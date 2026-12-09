@@ -57,9 +57,9 @@ Why here and not the alternatives:
   "config": {                   // arbitrary nested dict; passed through verbatim
     "catalog_type": "rest",
     "uri": "https://biglake.googleapis.com/iceberg/v1/restcatalog",
-    "warehouse": "bl://projects/mabeldev/catalogs/opteryx-iceberg-tier1-test",
+    "warehouse": "bl://projects/my-project/catalogs/my-iceberg-catalog",
     "google_auth_scopes": ["https://www.googleapis.com/auth/cloud-platform"],
-    "header.x-goog-user-project": "mabeldev"
+    "header.x-goog-user-project": "my-project"
   },
   "auth": {
     "mode": "ambient",          // "ambient" (ADC — first-class, no secret) | "stored"
@@ -70,7 +70,7 @@ Why here and not the alternatives:
   "preserve-sql-case": false,
   "version": 1,                 // bumped on every write; drives cache invalidation (§3)
   "updated-at-ms": 1755648000000,
-  "updated-by": "justin.joyce@joocer.com"
+  "updated-by": "someone@example.com"
 }
 ```
 

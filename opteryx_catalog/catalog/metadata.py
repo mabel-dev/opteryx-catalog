@@ -93,7 +93,7 @@ class Snapshot:
 
 
 # --------------------------------------------------------------------------
-# Forks (FORKS_DESIGN.md S3.1)
+# Forks (docs/design/FORKS_DESIGN.md S3.1)
 # --------------------------------------------------------------------------
 
 
@@ -349,7 +349,7 @@ class DatasetMetadata:
     # destroy the value before `scripts/backfill_refresh_trigger_identity.py`
     # has copied it onto the triggers. Retired with that script's last run.
     runs_as: str | None = None
-    # THE FORK BLOCK (FORKS_DESIGN.md S3.1). None on a dataset that was not
+    # THE FORK BLOCK (docs/design/FORKS_DESIGN.md S3.1). None on a dataset that was not
     # cloned from another - which is almost all of them, and why this is read
     # as a whole object rather than as four loose fields.
     #

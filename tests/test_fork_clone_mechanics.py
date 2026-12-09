@@ -1,6 +1,6 @@
 """Cloning moves no bytes, and the fork reads the upstream's files.
 
-`FORKS_DESIGN.md` S4, S6. The catalog-level `clone_dataset` needs Firestore;
+`docs/design/FORKS_DESIGN.md` S4, S6. The catalog-level `clone_dataset` needs Firestore;
 what is driven here is the mechanism underneath it against real manifests and
 real storage - the upstream's entries committed verbatim onto a second dataset
 in a different location.

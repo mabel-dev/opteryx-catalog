@@ -30,10 +30,11 @@ Materialized views are untouched by the rule and by this sweep: a refresh is a
 wholesale re-derivation that consumes no window, so a view legitimately keeps
 one trigger per source. Only `kind == "task"` triggers are counted.
 
-See `TASK_WINDOWING_DESIGN.md` for the reasoning, and
+See `docs/design/TASK_WINDOWING_DESIGN.md` for the reasoning, and
 `scripts/find_catalog_orphans.py` for the sweep this follows.
 """
 
+import os
 import argparse
 import json
 import sys
@@ -111,7 +112,12 @@ def main() -> int:
         "workspaces", nargs="*", help="limit findings to these workspaces (default: all)"
     )
     parser.add_argument("--json", action="store_true", help="emit findings as JSON lines")
-    parser.add_argument("--project", default="mabeldev")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("GCP_PROJECT_ID"),
+        required=not os.environ.get("GCP_PROJECT_ID"),
+        help="GCP project holding the catalog Firestore (default: $GCP_PROJECT_ID)",
+    )
     parser.add_argument("--database", default="catalogs")
     args = parser.parse_args()
 

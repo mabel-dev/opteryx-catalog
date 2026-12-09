@@ -7,7 +7,7 @@ never enumerate anything, but LISTING is a Firestore collection-group query
 over dataset docs (`odata.opteryx`'s service document), so those tables are
 invisible to every catalogue-browsing surface.
 
-This module closes that gap the way WORKSPACE_CATALOG_RESOLUTION.md section 5
+This module closes that gap the way docs/design/WORKSPACE_CATALOG_RESOLUTION.md section 5
 settled it: project the external catalog's listing into Firestore as *stub*
 dataset documents. Each carries
 

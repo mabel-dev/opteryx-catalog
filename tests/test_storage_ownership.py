@@ -1,6 +1,6 @@
 """A dataset deletes only the bytes it domiciles.
 
-`FORKS_DESIGN.md` S5.2. Every physical deleter in the catalog is scoped to the
+`docs/design/FORKS_DESIGN.md` S5.2. Every physical deleter in the catalog is scoped to the
 dataset's own `location`, and three of them were already scoped that way by
 accident - they enumerate candidates by LISTING that prefix, so a foreign path
 is never a candidate. `SnapshotExpiration` is the one that was not: it

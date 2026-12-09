@@ -414,7 +414,7 @@ no service that would actually reject it. Ambient auth cannot fail the way a
 stored credential fails.
 
 A standing Apache Polaris 1.7 fixture now closes that gap — Cloud Run
-`polaris-opteryx-fixture` in `mabeldev`, metastore on an external Postgres,
+`polaris-opteryx-fixture` in the dev project, metastore on an external Postgres,
 warehouse on `gs://opteryx-polaris-fixture`, catalog `opteryx_fixture`, table
 `interop_ns.people` seeded by plain `pyiceberg.catalog.rest.RestCatalog`. It is
 **kept, not torn down**, on the same precedent as the BigLake tier-1 catalog.
@@ -535,9 +535,9 @@ the logs — the guard-rail test in worker.opteryx cannot catch that class.
   `opteryx-catalog[kms]>=0.4.101` and both services were redeployed. This is
   the deploy prerequisite Phase 5's status note anticipated, on both sides.
 - **`CATALOG_KMS_KEY`** is now set in the platform config document
-  (`config/mabeldev`) to
-  `projects/mabeldev/locations/us-east1/keyRings/opteryx-catalog-secrets/cryptoKeys/workspace-bindings`.
-  Encrypt and decrypt are granted to `762690895289-compute@`, which control and
+  (`config/<project>`) to a Cloud KMS key
+  (`projects/<project>/locations/<region>/keyRings/<ring>/cryptoKeys/<key>`).
+  Encrypt and decrypt are granted to the default compute service account, which control and
   worker **both** run as in this deployment — so §2's intended split (control
   encrypts, worker `useToDecrypt`) is expressed in the grant but not actually
   enforced by distinct identities here.

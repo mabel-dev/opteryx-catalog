@@ -264,7 +264,7 @@ RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION = "relationship-suppressions"
 TAGS_SUBCOLLECTION = "tags"
 
 # Subcollection under a dataset document holding the FORKS TAKEN OF IT - one
-# document per live fork (FORKS_DESIGN.md S3.2), keyed by the fork's fully
+# document per live fork (docs/design/FORKS_DESIGN.md S3.2), keyed by the fork's fully
 # qualified name with dots replaced, so registering is idempotent and looking
 # one up is a document get rather than a query.
 #
@@ -653,7 +653,7 @@ def _borrowed_paths(entries) -> frozenset:
     """Every file a fork's borrowed entries name - data files and delete vectors.
 
     The exemption a clone or resync hands `truncate_and_add_files`: these are
-    outside the fork's own location by design (FORKS_DESIGN.md S5.2), and they
+    outside the fork's own location by design (docs/design/FORKS_DESIGN.md S5.2), and they
     are safe to admit because they came from the upstream manifest this catalog
     read and pinned, not from a caller.
     """
@@ -1090,7 +1090,7 @@ def _refuse_resurrection(stored_doc, document: dict) -> None:
     Writing it would bring the old name back carrying the SAME `location` as the
     renamed dataset - and that ghost's expiration, seeing only its own snapshot,
     would quarantine and then delete every file the renamed dataset writes after
-    (RENAME_METADATA_ONLY_DESIGN.md).
+    (docs/design/RENAME_METADATA_ONLY_DESIGN.md).
     """
     if not stored_doc.exists:
         raise DatasetNotFound(
@@ -2133,7 +2133,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # from an external catalog, which own no files here. Nothing is ever
         # written to such a location, and `rename_dataset` refuses them. It is
         # to be replaced by an explicit "no location" once the architect rules
-        # on stubs (RENAME_METADATA_ONLY_DESIGN.md, Q3).
+        # on stubs (docs/design/RENAME_METADATA_ONLY_DESIGN.md, Q3).
         metadata = DatasetMetadata(
             dataset_identifier=identifier,
             location=data.get("location")
@@ -2189,7 +2189,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         metadata.sources = list(data.get("sources") or [])
         metadata.sources_complete = bool(data.get("sources-complete", False))
         metadata.runs_as = data.get("runs-as")
-        # The fork block (FORKS_DESIGN.md S3.1). None for a dataset that is
+        # The fork block (docs/design/FORKS_DESIGN.md S3.1). None for a dataset that is
         # not a fork, which is the overwhelming majority - `Fork.from_dict`
         # reads a malformed or half-written block as "not a fork" rather than
         # as a fork missing an anchor.
@@ -2396,7 +2396,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 f"{', '.join(sorted(dependents))}. Drop those first."
             )
 
-        # Refuse to drop a dataset that forks are standing on (FORKS_DESIGN.md
+        # Refuse to drop a dataset that forks are standing on (docs/design/FORKS_DESIGN.md
         # S5.3). Their manifests name THIS dataset's files, and its storage is
         # reclaimed by reconciliation once the catalog stops claiming the
         # location - so the drop would not merely orphan the relationship, it
@@ -2550,7 +2550,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         under it, creates the same documents under the new name, and deletes
         the old ones. It commits whole or not at all, so there is no state in
         which both names exist or neither does, and there is no storage I/O to
-        interleave with it (RENAME_METADATA_ONLY_DESIGN.md).
+        interleave with it (docs/design/RENAME_METADATA_ONLY_DESIGN.md).
 
         That is only sound because the dataset's `location` is carried over
         VERBATIM and nothing derives it from a name any more: `create_dataset`
@@ -2691,7 +2691,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 )
 
             # v1: a dataset in a fork relationship, either end, cannot be
-            # renamed (FORKS_DESIGN.md S5.3). Both sides record the other BY
+            # renamed (docs/design/FORKS_DESIGN.md S5.3). Both sides record the other BY
             # NAME, so a rename has to rewrite the other end - very often in
             # another workspace, on a document `save_dataset_metadata` writes
             # whole with `set()`. A read-modify-write against a document that
@@ -7038,7 +7038,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         )
 
     # ------------------------------------------------------------------
-    # Fork registry (FORKS_DESIGN.md S3.2)
+    # Fork registry (docs/design/FORKS_DESIGN.md S3.2)
     # ------------------------------------------------------------------
     #
     # Every method here addresses an UPSTREAM, which is very often in another
@@ -7184,7 +7184,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         return sorted(rows, key=lambda row: row.get("fork") or "")
 
     # ------------------------------------------------------------------
-    # Clone and resync (FORKS_DESIGN.md S4, S7)
+    # Clone and resync (docs/design/FORKS_DESIGN.md S4, S7)
     # ------------------------------------------------------------------
 
     def _upstream_entries(self, upstream, snapshot_id: int | None):

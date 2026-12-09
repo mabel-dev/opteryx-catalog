@@ -17,14 +17,14 @@ identities, deploy updated worker/jobs, release + pin a new opteryx-catalog
 (services pin `>=0.4.78`; triggers first shipped in 0.4.81).
 
 `TASKS_OIDC_SA` is **not** a setting to deploy (2026-08-09). Every Opteryx
-Cloud Run service runs as `762690895289-compute@developer.gserviceaccount.com`,
+Cloud Run service runs as the default compute service account,
 whose numeric id is the `GPC_SUBJECT` the worker pins - so the account to mint
 for is always "whoever this process already is", read from the metadata server
 (`trigger_firing._oidc_service_account`). The env var survives only as an
 escape hatch. No token now means a hard failure into the audit log rather than
 a task the worker 401s and Cloud Tasks silently retries into expiry.
 
-Live E2E (2026-08-06, dev/mabeldev): registration → trigger → commit →
+Live E2E (2026-08-06, dev project): registration → trigger → commit →
 job-doc write all verified against the real catalog; enqueue 403'd on queue
 IAM and failed loudly (alert + trigger.fire_failed audit) as designed. Test
 artifacts left in `opteryx.tests_temp.mv_e2e_*`; a sample trigger also sits

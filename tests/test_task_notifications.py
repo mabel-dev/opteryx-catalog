@@ -343,7 +343,7 @@ def test_the_request_targets_the_internal_route_with_the_admin_token(configured)
 
 # --- who is sending: OIDC (SEC-06 CTRL-7) ---------------------------------------
 
-RUNTIME_SA = "run-jobs@mabeldev.iam.gserviceaccount.com"
+RUNTIME_SA = "run-jobs@my-project.iam.gserviceaccount.com"
 
 
 def test_the_audience_is_the_one_control_verifies():

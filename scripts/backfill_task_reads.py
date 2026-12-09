@@ -50,6 +50,7 @@ document - and only where the stored value is missing or differs. Exits 0
 either way; the summary line is the report.
 """
 
+import os
 import argparse
 import sys
 from pathlib import Path
@@ -262,7 +263,12 @@ def main() -> int:
     parser.add_argument("workspaces", nargs="*", help="limit the backfill to these workspaces")
     parser.add_argument("--all", action="store_true", help="walk every workspace")
     parser.add_argument("--apply", action="store_true", help="write `reads` (default: dry run)")
-    parser.add_argument("--project", default="mabeldev")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("GCP_PROJECT_ID"),
+        required=not os.environ.get("GCP_PROJECT_ID"),
+        help="GCP project holding the catalog Firestore (default: $GCP_PROJECT_ID)",
+    )
     parser.add_argument("--database", default="catalogs")
     args = parser.parse_args()
 

@@ -21,7 +21,7 @@ named, so the read side and the delete side cannot drift apart.
 
 Making it explicit everywhere means a deleter's safety is a property of the
 code rather than of how it happened to enumerate - and it is what lets a
-dataset's manifest reference another dataset's files at all (FORKS_DESIGN.md
+dataset's manifest reference another dataset's files at all (docs/design/FORKS_DESIGN.md
 S5.2).
 """
 

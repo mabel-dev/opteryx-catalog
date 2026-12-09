@@ -1,6 +1,6 @@
 """A fork pins the upstream snapshot it rests on, exactly as a tag does.
 
-`FORKS_DESIGN.md` S5.1. This is the invariant the whole fork design stands on:
+`docs/design/FORKS_DESIGN.md` S5.1. This is the invariant the whole fork design stands on:
 a fork's manifest names files it does not own, so the only thing keeping those
 files alive is that the upstream is still retaining the snapshot that names
 them. Retain the snapshot and the files are never orphans - so nothing

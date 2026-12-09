@@ -284,7 +284,7 @@ class RenameTooLarge(CatalogError):
 class ForkError(CatalogError):
     """A fork operation that cannot be performed as asked.
 
-    Covers the whole family (FORKS_DESIGN.md): cloning something that cannot be
+    Covers the whole family (docs/design/FORKS_DESIGN.md): cloning something that cannot be
     cloned, resyncing a dataset that is not a fork or has nothing to resync to,
     and resyncing over local edits without `FORCE`. One class because every one
     of them is answered the same way - by the person, changing what they asked

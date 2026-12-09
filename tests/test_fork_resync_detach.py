@@ -1,6 +1,6 @@
 """RESYNC and DETACH, driven through the catalog's own `resync_fork` / `detach_fork`.
 
-`FORKS_DESIGN.md` S8.2, S8.3. `test_fork_clone_mechanics.py` drives the clone
+`docs/design/FORKS_DESIGN.md` S8.2, S8.3. `test_fork_clone_mechanics.py` drives the clone
 mechanism underneath `clone_dataset`; nothing drove the two maintenance
 operations at all. Here the REAL methods run - the drift and no-op refusals,
 the re-borrow, the fork block's rewrite, the copy-and-rewrite of a detach - on

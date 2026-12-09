@@ -94,7 +94,7 @@ def pinned_snapshot_ids(catalog, identifier: str, metadata) -> set[int]:
 
     A tag pins its snapshot from expiry until the tag is dropped
     (SNAPSHOT_TAGS_DESIGN.md S4); a fork pins the snapshot it was taken from
-    until it resyncs forward or goes away (FORKS_DESIGN.md S5.1). This set is a
+    until it resyncs forward or goes away (docs/design/FORKS_DESIGN.md S5.1). This set is a
     PROTECTED input: it decides what may not be touched.
 
     Both kinds are the same statement - "something outside this dataset's own

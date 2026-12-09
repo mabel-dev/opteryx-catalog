@@ -6,7 +6,7 @@ state - so binding lifecycle rides along with the workspace's own: created
 with it, deleted by DROP WORKSPACE, reachable only by whoever already knows
 the workspace's name. A workspace with no block is backed by the native
 catalog; every pre-existing workspace is therefore grandfathered with zero
-writes. See WORKSPACE_CATALOG_RESOLUTION.md for the full design.
+writes. See docs/design/WORKSPACE_CATALOG_RESOLUTION.md for the full design.
 
 These are deliberately plain functions over a Firestore client, NOT methods
 on `OpteryxCatalog`: the query-time resolver must not pay full handle

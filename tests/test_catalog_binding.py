@@ -1,6 +1,6 @@
 """Workspace catalog bindings: read/write/clear on the `$properties` doc.
 
-Covers the Phase 1 contract from WORKSPACE_CATALOG_RESOLUTION_PLAN.md:
+Covers the Phase 1 contract from docs/design/WORKSPACE_CATALOG_RESOLUTION_PLAN.md:
 round-trip including version monotonicity, shell-workspace provisioning with
 the full lifecycle seed, write-time rejection of malformed bindings, and
 clear-to-native semantics.

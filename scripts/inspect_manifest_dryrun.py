@@ -291,7 +291,7 @@ if __name__ == "__main__":
     # Default to the same test-friendly defaults when env vars are unset
     catalog_kwargs = {
         "workspace": os.getenv("OPTERYX_WORKSPACE", "opteryx"),
-        "firestore_project": os.getenv("OPTERYX_FIRESTORE_PROJECT", "mabeldev"),
+        "firestore_project": os.environ["OPTERYX_FIRESTORE_PROJECT"],
         "firestore_database": os.getenv("OPTERYX_FIRESTORE_DATABASE", "catalogs"),
         "gcs_bucket": os.getenv("OPTERYX_GCS_BUCKET", "opteryx_data"),
     }

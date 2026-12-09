@@ -18,7 +18,7 @@ from the file, and that is the whole contract.
 The manifest references the sidecar per data file via two columns
 (``delete_file_path``, ``deleted_record_count``), both reading as "no deletes"
 when absent so pre-MOR manifests and readers are unaffected. See
-MOR_DELETES_DESIGN.md.
+docs/design/MOR_DELETES_DESIGN.md.
 
 Sidecar schema (all types already exercised by the manifest writer — the
 bitmap is base64 in a VARCHAR because rugo's generic reader materialises

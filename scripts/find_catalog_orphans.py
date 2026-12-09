@@ -14,6 +14,7 @@ See `opteryx_catalog.integrity` for what each finding kind means and why
 `list_documents()` is the only read that can see a ghost.
 """
 
+import os
 import argparse
 import json
 import sys
@@ -29,7 +30,12 @@ def main() -> int:
     parser.add_argument("workspaces", nargs="*", help="workspaces to audit")
     parser.add_argument("--all", action="store_true", help="audit every workspace")
     parser.add_argument("--json", action="store_true", help="emit findings as JSON lines")
-    parser.add_argument("--project", default="mabeldev")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("GCP_PROJECT_ID"),
+        required=not os.environ.get("GCP_PROJECT_ID"),
+        help="GCP project holding the catalog Firestore (default: $GCP_PROJECT_ID)",
+    )
     parser.add_argument("--database", default="catalogs")
     args = parser.parse_args()
 

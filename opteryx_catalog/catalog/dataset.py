@@ -999,7 +999,7 @@ class SimpleDataset(Dataset):
 
         `None` for a dataset that is not a fork. Otherwise
         `{upstream, base_snapshot, revisions_behind, revisions_ahead,
-        last_sync_ms}` (FORKS_DESIGN.md S6).
+        last_sync_ms}` (docs/design/FORKS_DESIGN.md S6).
 
         BOTH NUMBERS ARE UPPER BOUNDS, and every caller must word them that
         way - "at most 3 revisions behind", never "3 commits behind". Sequence
@@ -2903,7 +2903,7 @@ class SimpleDataset(Dataset):
         self._after_commit(author, snap)
 
     # ------------------------------------------------------------------
-    # Merge-on-read deletes (see catalog/deletes.py and MOR_DELETES_DESIGN.md)
+    # Merge-on-read deletes (see catalog/deletes.py and docs/design/MOR_DELETES_DESIGN.md)
     # ------------------------------------------------------------------
 
     def _advance_current_snapshot(self, snapshot_id: int) -> None:

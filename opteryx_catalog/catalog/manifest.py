@@ -1373,7 +1373,7 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         # existed) means "no deletes" — readers must treat absence and
         # zero identically. record_count above stays PHYSICAL rows;
         # live rows are record_count - deleted_record_count. See
-        # catalog/deletes.py and MOR_DELETES_DESIGN.md.
+        # catalog/deletes.py and docs/design/MOR_DELETES_DESIGN.md.
         "delete_file_path": "VARCHAR",
         "deleted_record_count": "INTEGER",
         # How many row groups the data file holds. NULL - including on every

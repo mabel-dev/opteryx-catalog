@@ -1,7 +1,7 @@
 """DROP WORKSPACE on a shell workspace (catalog binding, no data plane).
 
 A workspace bound to an external catalog (see binding.py /
-WORKSPACE_CATALOG_RESOLUTION.md) has a `$properties` doc and nothing else: no
+docs/design/WORKSPACE_CATALOG_RESOLUTION.md) has a `$properties` doc and nothing else: no
 collections, no datasets, no GCS locations. Dropping it must be a clean
 no-op-plus-delete - empty sweep, `$properties` removed - not an error from
 machinery expecting a data plane.

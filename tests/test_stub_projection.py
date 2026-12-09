@@ -1,6 +1,6 @@
 """Stub dataset projection: reconciling a bound workspace's listing.
 
-Covers the Phase 6 primitive from WORKSPACE_CATALOG_RESOLUTION_PLAN.md: what
+Covers the Phase 6 primitive from docs/design/WORKSPACE_CATALOG_RESOLUTION_PLAN.md: what
 gets added, what gets removed, what is deliberately left alone (real dataset
 documents, in both directions), the freshness stamp written onto the binding
 block, and the two refusals - an unknown workspace and an unbound one.

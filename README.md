@@ -93,7 +93,7 @@ export GOOGLE_CLOUD_PROJECT="my-gcp-project"
 A user-created commit on a dataset carrying triggers submits
 `REFRESH MATERIALIZED VIEW <name>` for each target materialized view to
 jobs.opteryx (`POST /api/v1/jobs`) as the `federator` client; jobs writes the job
-and the worker fleet runs it (see `MATERIALIZED_VIEWS_TRIGGERS_PLAN.md`). Firing
+and the worker fleet runs it (see `docs/design/MATERIALIZED_VIEWS_TRIGGERS_PLAN.md`). Firing
 environments need:
 
 | Variable | Default | Purpose |
@@ -339,7 +339,7 @@ now`, each hit claimed with `claim_schedule_tick` so overlapping ticks cannot
 double-fire), and `trigger_firing.fire_signal(catalog, task, caller)` is its
 webhook. The caller of a signal is the event, not the context: the run assumes
 the trigger's `runs-as` and the caller is recorded as `fired_by`. See
-`SCHEDULE_SIGNAL_TRIGGERS_DESIGN.md`.
+`docs/design/SCHEDULE_SIGNAL_TRIGGERS_DESIGN.md`.
 
 ### Materialized views and triggers ⚡
 
@@ -671,7 +671,7 @@ python -m pytest
 
 ## Compaction 🔧
 
-This catalog supports small file compaction to improve query performance. See [COMPACTION.md](COMPACTION.md) for detailed design documentation.
+This catalog supports small file compaction to improve query performance. See [COMPACTION.md](docs/COMPACTION.md) for detailed design documentation.
 
 ### Quick Start
 
@@ -703,7 +703,7 @@ Scheduling is handled by the `xb500.opteryx` housekeeping service (Cloud
 Scheduler → `/housekeeping/trigger_compaction`), which submits `OPTIMIZE` as
 `federator` for every dataset that identity may write — workspaces with
 maintenance turned on, plus `public` and `samples`. See
-[COMPACTION.md](COMPACTION.md).
+[COMPACTION.md](docs/COMPACTION.md).
 
 Rules `brute` and `sort_aware` are independent. To attempt both in one tick,
 call `compact()` twice in series rather than chaining them in a single call:

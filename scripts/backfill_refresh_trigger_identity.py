@@ -56,6 +56,7 @@ Companion to `opteryx_catalog/integrity.py`, whose `platform-identity-owner`
 finding now covers refresh triggers too: expect it clean after this has run.
 """
 
+import os
 import argparse
 import sys
 from pathlib import Path
@@ -258,7 +259,12 @@ def main() -> int:
         help="with --apply: remove the view-level field from every view whose "
         "refresh triggers all carry an identity",
     )
-    parser.add_argument("--project", default="mabeldev")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("GCP_PROJECT_ID"),
+        required=not os.environ.get("GCP_PROJECT_ID"),
+        help="GCP project holding the catalog Firestore (default: $GCP_PROJECT_ID)",
+    )
     parser.add_argument("--database", default="catalogs")
     args = parser.parse_args()
     if args.retire and not args.apply:

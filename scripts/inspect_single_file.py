@@ -40,7 +40,7 @@ if __name__ == "__main__":
 
     catalog_kwargs = {
         "workspace": os.getenv("OPTERYX_WORKSPACE", "opteryx"),
-        "firestore_project": os.getenv("OPTERYX_FIRESTORE_PROJECT", "mabeldev"),
+        "firestore_project": os.environ["OPTERYX_FIRESTORE_PROJECT"],
         "gcs_bucket": os.getenv("OPTERYX_GCS_BUCKET", "opteryx_data"),
     }
 

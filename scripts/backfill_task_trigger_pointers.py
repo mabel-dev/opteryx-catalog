@@ -40,6 +40,7 @@ Companion to `scripts/find_multiply_triggered_tasks.py`, which is the verifier
 this trusts: run that first, and expect it clean.
 """
 
+import os
 import argparse
 import sys
 from collections import defaultdict
@@ -205,7 +206,12 @@ def main() -> int:
     parser.add_argument(
         "--apply", action="store_true", help="write the pointers (default: dry run)"
     )
-    parser.add_argument("--project", default="mabeldev")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("GCP_PROJECT_ID"),
+        required=not os.environ.get("GCP_PROJECT_ID"),
+        help="GCP project holding the catalog Firestore (default: $GCP_PROJECT_ID)",
+    )
     parser.add_argument("--database", default="catalogs")
     args = parser.parse_args()
 
