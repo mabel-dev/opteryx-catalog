@@ -3952,6 +3952,43 @@ class SimpleDataset(Dataset):
         # Map column name -> index for every schema column
         col_to_idx: dict[str, int] = {_column_name(c): i for i, c in enumerate(schema_columns)}
 
+        # Map column name -> stable field id, where the schema has one. An
+        # entry's per-column lists are in the order of the FILE that produced
+        # it (`field_ids[i]` names the column behind `min_values[i]`), and a
+        # file need not share the schema's column order: an upload whose
+        # columns arrive in another order is written exactly as it arrived.
+        # Reading such an entry by schema position put one column's bounds on
+        # another - public.github.events reported `created_at` with the text
+        # ordinal of a URL ("https:/") as its maximum and `actor_id` with that
+        # of the `payload` column ("{}"). Positions are only the fallback for
+        # entries written before field ids existed.
+        def _column_field_id(column):
+            fid = column.get("id") if isinstance(column, dict) else getattr(column, "id", None)
+            return _as_int(fid)
+
+        col_to_fid: dict[str, int | None] = {
+            _column_name(c): _column_field_id(c) for c in schema_columns
+        }
+
+        def _entry_positions(ent: dict) -> dict[str, int | None]:
+            """Schema column -> position in this entry's lists; None = absent."""
+            entry_fids = ent.get("field_ids")
+            if not isinstance(entry_fids, (list, tuple)) or not entry_fids:
+                return col_to_idx
+            position_of_fid: dict[int, int] = {}
+            for position, fid in enumerate(entry_fids):
+                fid = _as_int(fid)
+                if fid is not None and fid not in position_of_fid:
+                    position_of_fid[fid] = position
+            if not position_of_fid:
+                return col_to_idx
+            positions: dict[str, int | None] = {}
+            for name, schema_idx in col_to_idx.items():
+                fid = col_to_fid.get(name)
+                # A schema with no ids cannot be matched by id: keep position.
+                positions[name] = schema_idx if fid is None else position_of_fid.get(fid)
+            return positions
+
         # The stored type spelling per column, which is what turns an ordinal key
         # back into a value. Read from the same two shapes the columns come in.
         # An UNDECLARED type is None here, not a spelling: see
@@ -4020,7 +4057,11 @@ class SimpleDataset(Dataset):
             profiles = ent.get("content_profiles") or []
             file_rows = _as_int(ent.get("record_count")) or 0
 
-            for cname, cidx in col_to_idx.items():
+            for cname, cidx in _entry_positions(ent).items():
+                if cidx is None:
+                    # The file carries no such field (written before the
+                    # column was added): it holds no values for it.
+                    continue
                 # nulls
                 null_count = _as_int(_at(ncounts, cidx))
                 if null_count is not None:
