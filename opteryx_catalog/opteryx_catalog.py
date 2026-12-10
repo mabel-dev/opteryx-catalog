@@ -7869,6 +7869,56 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             .document(LEASE_DOCUMENT)
         )
 
+    def _auto_compaction_ref(self, collection: str, dataset_name: str):
+        from .auto_compaction import STATE_DOCUMENT
+
+        return (
+            self._dataset_doc_ref(collection, dataset_name)
+            .collection(MAINTENANCE_SUBCOLLECTION)
+            .document(STATE_DOCUMENT)
+        )
+
+    def claim_auto_compaction(self, dataset_identifier: str, small: int, threshold: int):
+        """Atomically decide whether this commit may ask for a compaction, and if so
+        record the request (`auto_compaction.decide`).
+
+        Read, decide and stamp are ONE transaction, the `claim_trigger_fire` pattern:
+        a burst of commits that all cross the threshold resolves to one request.
+        Returns the `Decision`; nothing is written unless it is granted.
+        """
+        from .auto_compaction import decide
+
+        collection, dataset_name = self._local_parts(dataset_identifier)
+        ref = self._auto_compaction_ref(collection, dataset_name)
+
+        @firestore.transactional
+        def _claim(transaction):
+            current = ref.get(transaction=transaction)
+            state = (current.to_dict() or {}) if current.exists else {}
+            now_ms = int(time.time() * 1000)
+            decision = decide(state, small, threshold, now_ms)
+            if decision.granted:
+                transaction.set(
+                    ref,
+                    {"claimed-at-ms": now_ms, "small-files-at-claim": int(small)},
+                    merge=True,
+                )
+            return decision
+
+        return _claim(self.firestore_client.transaction())
+
+    def record_compaction(self, dataset_identifier: str, small_after: int) -> None:
+        """Note what a compaction left behind, so the next request is counted from it
+        (`auto_compaction`). Called by every compaction commit, scheduled or not."""
+        collection, dataset_name = self._local_parts(dataset_identifier)
+        self._auto_compaction_ref(collection, dataset_name).set(
+            {
+                "compacted-at-ms": int(time.time() * 1000),
+                "small-files-after-compaction": int(small_after),
+            },
+            merge=True,
+        )
+
     def claim_maintenance_lease(
         self, dataset_identifier: str, *, holder: str, operation: str, ttl_seconds: int
     ) -> MaintenanceLease:

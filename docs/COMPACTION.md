@@ -158,6 +158,27 @@ if plan is not None:
     compactor.compact(dry_run=False)
 ```
 
+#### 4. Commit-Time Trigger
+
+A streaming dataset gathers hundreds of small files between scheduled passes
+(opteryx.fleet.metrics: a one-file commit about every 75 s). So after every
+user-created commit the catalog asks for a compaction when the dataset has
+gathered `n` more sub-floor files (under 512 MiB uncompressed) since its last
+one (`opteryx_catalog/auto_compaction.py`):
+
+- each commit's summary carries `small-data-files`, derived from the manifest
+  like the other totals;
+- the request is claimed in one transaction on `maintenance/auto-compaction`,
+  at most once per 30 minutes, and counted from what the last compaction left
+  (or, if none came of the last request, from the count at that request);
+- it submits `OPTIMIZE TABLE <ws.collection.dataset>` to jobs as `federator`,
+  only where the workspace has maintenance ON.
+
+`n` defaults to 50; a dataset sets its own with `maintenance-policy` key
+`auto-compaction-files` (0 turns it off). `OPTERYX_AUTO_COMPACTION=0` turns it
+off for a process, and so does `OPTERYX_TRIGGER_FIRING=0`. The scheduled pass
+is unchanged.
+
 ### Implementation Components
 
 #### 1. File Analysis (`compaction.py`)

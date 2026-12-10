@@ -1661,6 +1661,8 @@ class SimpleDataset(Dataset):
         inheriting the wrong ones. `compaction_commit` computes its totals this
         way too.
         """
+        from ..auto_compaction import small_file_count
+
         total_files_size = 0
         total_data_size = 0
         total_records = 0
@@ -1673,6 +1675,9 @@ class SimpleDataset(Dataset):
             "total-files-size": total_files_size,
             "total-data-size": total_data_size,
             "total-records": total_records,
+            # Sub-floor files, what a commit-time compaction request is counted in
+            # (`auto_compaction`).
+            "small-data-files": small_file_count(entries),
         }
 
     def _warn_if_summary_disagrees(self, snapshot, entries: list[dict]) -> None:
@@ -1847,6 +1852,22 @@ class SimpleDataset(Dataset):
                 exc,
                 note="trigger firing failed after commit",
                 fingerprint=("after-commit-firing", self.identifier),
+                context={"dataset": self.identifier},
+            )
+
+        # Ask for a compaction if this commit took the dataset's small files `n` past
+        # its last one. `request_compaction` never raises; reading the policy is
+        # guarded too, because nothing after a landed commit may break it.
+        try:
+            from ..auto_compaction import request_compaction
+
+            policy = getattr(getattr(self, "_metadata", None), "maintenance_policy", None)
+            request_compaction(self.catalog, self.identifier, snapshot, policy)
+        except Exception as exc:  # noqa: BLE001 - the commit already landed
+            _alert(
+                exc,
+                note="auto compaction request failed after commit",
+                fingerprint=("auto-compaction", self.identifier),
                 context={"dataset": self.identifier},
             )
 
@@ -3355,8 +3376,27 @@ class SimpleDataset(Dataset):
             records_added=snap.summary["added-records"],
             records_removed=snap.summary["deleted-records"],
         )
+        self._record_compaction(snap)
         self._after_commit(author, snap)
         return snap
+
+    def _record_compaction(self, snap: Snapshot) -> None:
+        """Tell commit-time compaction requests what this compaction left, so they count
+        from here (`auto_compaction`). Never raises: the compaction has landed."""
+        if self.catalog is None or not hasattr(self.catalog, "record_compaction"):
+            return
+        small = (snap.summary or {}).get("small-data-files")
+        if small is None:
+            return
+        try:
+            self.catalog.record_compaction(self.identifier, int(small))
+        except Exception as exc:  # noqa: BLE001 - the commit already landed
+            _alert(
+                exc,
+                note="could not record a compaction for commit-time requests",
+                fingerprint=("auto-compaction-record", self.identifier),
+                context={"dataset": self.identifier},
+            )
 
     def _compaction_may_rebase_over(self, baseline_snapshot_id: int) -> bool:
         """Whether a compaction planned against `baseline_snapshot_id` may commit on the
