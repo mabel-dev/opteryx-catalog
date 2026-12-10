@@ -22,6 +22,15 @@ at most once per interval:
   instead of asking again every interval for ever;
 - a dataset never asked and never compacted starts from zero.
 
+A compaction is found in the SNAPSHOT HISTORY as well as in that record. The record is
+written by the compacting process's catalog, so a compaction run through a library that
+predates it, or made with the catalog directly, leaves none - and the bar stayed at the
+count of the request that started it, so a streaming dataset went unasked for hours
+(opteryx.fleet.metrics, 2026-12-10: compacted 153 -> 1 at 21:35 by a 0.4.214 worker, not
+asked again until it was 203). So when the newest recorded event is a request, the claim
+also reads the dataset's `compact` snapshots (`compaction_from_history`): the newest one
+after the request is the newest compaction, and is written back as the record.
+
 The request is CLAIMED in one Firestore transaction on the dataset's
 `maintenance/auto-compaction` document (`OpteryxCatalog.claim_auto_compaction`), the
 `claim_trigger_fire` pattern: of a burst of commits that all cross the line, one asks.
@@ -110,6 +119,50 @@ class Decision:
     granted: bool
     reference: int
     reason: str
+
+
+COMPACT_OPERATION = "compact"
+
+
+def needs_history(state: dict | None) -> int | None:
+    """When the newest recorded event is a request, the time to read history from:
+    a compaction after it would not be in the record if its library predates
+    `record_compaction`. None when the record already ends in a compaction, or nothing
+    was ever requested (that dataset counts from zero whichever way, and reading its
+    whole history on a commit would cost more than the answer is worth)."""
+    state = state or {}
+    claimed_at = state.get("claimed-at-ms")
+    if claimed_at is None:
+        return None
+    compacted_at = state.get("compacted-at-ms")
+    if compacted_at is not None and int(compacted_at) >= int(claimed_at):
+        return None
+    return int(claimed_at)
+
+
+def compaction_from_history(compactions, since_ms: int) -> dict | None:
+    """The newest compaction after `since_ms`, as the record `record_compaction` would
+    have written: `compacted-at-ms` and `small-files-after-compaction`.
+
+    `compactions` are the dataset's `compact` snapshot documents (`timestamp-ms`,
+    `summary`). What the compaction left is its own `small-data-files` total; one written
+    before that total existed carries none and counts as 0 - a compaction leaves a file
+    or two, so the next request comes at most that early, and the interval still holds.
+    """
+    newest = None
+    for doc in compactions or ():
+        at = doc.get("timestamp-ms")
+        if at is None or int(at) <= since_ms:
+            continue
+        if newest is None or int(at) > int(newest["timestamp-ms"]):
+            newest = doc
+    if newest is None:
+        return None
+    left = (newest.get("summary") or {}).get("small-data-files")
+    return {
+        "compacted-at-ms": int(newest["timestamp-ms"]),
+        "small-files-after-compaction": int(left or 0),
+    }
 
 
 def decide(state: dict | None, small: int, threshold: int, now_ms: int) -> Decision:

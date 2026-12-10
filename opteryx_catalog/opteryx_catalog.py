@@ -7884,17 +7884,36 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         Read, decide and stamp are ONE transaction, the `claim_trigger_fire` pattern:
         a burst of commits that all cross the threshold resolves to one request.
-        Returns the `Decision`; nothing is written unless it is granted.
+
+        When the record ends in a request, the dataset's compaction snapshots are read
+        first (`auto_compaction.compaction_from_history`): a compaction that left no record is
+        taken from the history and written back as one, so it is counted from whether or
+        not this commit asks. That read is outside the transaction - snapshots are only
+        ever added, and the transaction re-checks that it is still newer than the record.
+        Returns the `Decision`; otherwise nothing is written unless it is granted.
         """
-        from .auto_compaction import decide
+        from .auto_compaction import compaction_from_history, decide, needs_history
 
         collection, dataset_name = self._local_parts(dataset_identifier)
         ref = self._auto_compaction_ref(collection, dataset_name)
+
+        found = None
+        current = ref.get()
+        since = needs_history((current.to_dict() or {}) if current.exists else {})
+        if since is not None:
+            found = compaction_from_history(
+                self._compaction_snapshot_docs(collection, dataset_name), since
+            )
 
         @firestore.transactional
         def _claim(transaction):
             current = ref.get(transaction=transaction)
             state = (current.to_dict() or {}) if current.exists else {}
+            if found is not None and int(found["compacted-at-ms"]) > int(
+                state.get("compacted-at-ms") or 0
+            ):
+                state = {**state, **found}
+                transaction.set(ref, dict(found), merge=True)
             now_ms = int(time.time() * 1000)
             decision = decide(state, small, threshold, now_ms)
             if decision.granted:
@@ -7906,6 +7925,23 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             return decision
 
         return _claim(self.firestore_client.transaction())
+
+    def _compaction_snapshot_docs(self, collection: str, dataset_name: str) -> list:
+        """The dataset's `compact` snapshot documents, with only what
+        `compaction_from_history` reads. Equality on one field, so the single-field index
+        serves it; filtering by time as well would need a composite index, and a
+        dataset holds only the compactions its retention keeps."""
+        from google.cloud.firestore_v1 import FieldFilter
+
+        from .auto_compaction import COMPACT_OPERATION
+
+        query = (
+            self._snapshots_collection(collection, dataset_name)
+            # Backquoted: a field path with a hyphen must be, or Firestore refuses it.
+            .where(filter=FieldFilter("`operation-type`", "==", COMPACT_OPERATION))
+            .select(["`timestamp-ms`", "summary"])
+        )
+        return [doc.to_dict() or {} for doc in query.stream()]
 
     def record_compaction(self, dataset_identifier: str, small_after: int) -> None:
         """Note what a compaction left behind, so the next request is counted from it

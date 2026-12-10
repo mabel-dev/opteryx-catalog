@@ -170,7 +170,10 @@ one (`opteryx_catalog/auto_compaction.py`):
   like the other totals;
 - the request is claimed in one transaction on `maintenance/auto-compaction`,
   at most once per 30 minutes, and counted from what the last compaction left
-  (or, if none came of the last request, from the count at that request);
+  (or, if none came of the last request, from the count at that request). The
+  last compaction is the one recorded on that document or, when a compaction
+  left no record (run by an older library), the newest `compact` snapshot after
+  the request, which is then written back as the record;
 - it submits `OPTIMIZE TABLE <ws.collection.dataset>` to jobs as `federator`,
   only where the workspace has maintenance ON.
 

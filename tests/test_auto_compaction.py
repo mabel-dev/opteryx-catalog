@@ -19,7 +19,9 @@ from opteryx_catalog import auto_compaction
 from opteryx_catalog import trigger_firing
 from opteryx_catalog.auto_compaction import MINIMUM_INTERVAL_SECONDS
 from opteryx_catalog.auto_compaction import SMALL_FILE_BYTES
+from opteryx_catalog.auto_compaction import compaction_from_history
 from opteryx_catalog.auto_compaction import decide
+from opteryx_catalog.auto_compaction import needs_history
 from opteryx_catalog.auto_compaction import request_compaction
 from opteryx_catalog.auto_compaction import small_file_count
 from opteryx_catalog.auto_compaction import threshold_for
@@ -81,6 +83,59 @@ def test_at_most_one_request_per_interval():
 
 def test_a_threshold_of_zero_is_off():
     assert decide(None, 10_000, 0, NOW).reason == "off"
+
+
+# --- a compaction found in the snapshot history ---------------------------------------
+
+
+def _history_doc(ts, op, small=None):
+    summary = {}
+    if small is not None:
+        summary["small-data-files"] = small
+    return {"timestamp-ms": ts, "operation-type": op, "summary": summary}
+
+
+def test_history_is_read_only_when_the_record_ends_in_a_request():
+    assert needs_history({}) is None  # never asked: counts from zero either way
+    assert needs_history({"claimed-at-ms": NOW}) == NOW
+    assert needs_history({"claimed-at-ms": NOW, "compacted-at-ms": NOW - 1}) == NOW
+    assert needs_history({"claimed-at-ms": NOW, "compacted-at-ms": NOW + 1}) is None
+
+
+def test_a_compaction_with_a_small_file_total_is_taken_as_recorded():
+    found = compaction_from_history([_history_doc(NOW + 2, "compact", small=1)], NOW)
+    assert found == {"compacted-at-ms": NOW + 2, "small-files-after-compaction": 1}
+
+
+def test_a_compaction_from_before_the_total_counts_from_zero():
+    found = compaction_from_history([_history_doc(NOW + 3, "compact")], NOW)
+    assert found == {"compacted-at-ms": NOW + 3, "small-files-after-compaction": 0}
+
+
+def test_the_newest_compaction_after_the_request_wins_and_older_ones_are_ignored():
+    history = [
+        _history_doc(NOW + 3, "compact", small=2),
+        _history_doc(NOW - 5, "compact", small=0),  # before the request
+        _history_doc(NOW + 1, "compact", small=4),
+    ]
+    assert compaction_from_history(history, NOW)["compacted-at-ms"] == NOW + 3
+    assert compaction_from_history([_history_doc(NOW - 5, "compact", small=0)], NOW) is None
+    assert compaction_from_history([], NOW) is None
+
+
+def test_fleet_metrics_2026_12_10_is_asked_again_after_50_not_203():
+    """Asked at 153 small files; a 0.4.214 worker compacted 153 -> 1 and left no record.
+    From the record alone the next request waited for 203. With the history it is due
+    once 50 have gathered since the compaction."""
+    claimed = NOW
+    state = {"claimed-at-ms": claimed, "small-files-at-claim": 153}
+    now = claimed + 3_000 + 75_000 * 51
+    small_now = 51
+
+    assert decide(state, small_now, 50, now).reason == "below-threshold"
+    found = compaction_from_history([_history_doc(claimed + 3_000, "compact")], needs_history(state))
+    decision = decide({**state, **found}, small_now, 50, now)
+    assert decision.granted and decision.reference == 0
 
 
 def test_small_files_are_sub_floor_by_uncompressed_size():
