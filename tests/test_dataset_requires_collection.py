@@ -86,3 +86,12 @@ def test_a_collection_founded_before_the_check_still_takes_datasets(catalog):
     catalog.create_dataset("legacy.new", None, author="alice")
 
     assert catalog.dataset_exists("legacy.new")
+
+
+def test_collection_exists_propagates_lookup_errors(catalog):
+    def boom(_):
+        raise RuntimeError("permission denied")
+
+    catalog._collection_ref = boom
+    with pytest.raises(RuntimeError, match="permission denied"):
+        catalog.collection_exists("fleet")

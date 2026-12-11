@@ -3815,16 +3815,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self.create_collection(collection, properties=properties, exists_ok=True, author=author)
 
     def collection_exists(self, collection: str) -> bool:
-        """Return True if the collection exists."""
-        try:
-            return self._collection_ref(collection).get().exists
-        except Exception as exc:  # noqa: BLE001 - Firestore client boundary
-            # On any error, be conservative and return False. Callers use this to
-            # decide whether to CREATE, and create_collection re-checks under its
-            # own guard, so a false negative costs a retry rather than a clobber.
-            logger.debug("collection_exists(%s) failed (%s)", collection, exc)
-            # On any error, be conservative and return False
-            return False
+        """Return True if the collection has a record, False if the lookup succeeded and found none.
+
+        A failed lookup (permissions, network, wrong project) raises: it is not
+        evidence the collection is absent.
+        """
+        return self._collection_ref(collection).get().exists
 
     def drop_collection(self, collection: str, author: str | None = None) -> None:
         """Drop a collection.

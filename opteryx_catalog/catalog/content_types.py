@@ -128,6 +128,22 @@ def set_blob() -> bytes | None:
     return _set_blob
 
 
+def profile_config() -> tuple | None:
+    """What another writer needs to produce profiles identical to
+    `profile_column`'s: ``(set_blob, splits, no_split_mask, version)``, or None
+    when tyran cannot compile the set here.
+
+    opteryx-core's native file statistics (FileStats) profile the files the
+    engine writes with this, so the pattern list and VERSION stay defined in
+    one place - here - and an engine-written file's profile merges with a
+    catalog-written one's.
+    """
+    blob = set_blob()
+    if blob is None:
+        return None
+    return blob, list(_SPLITS), _NO_SPLIT_MASK, VERSION
+
+
 def profile_column(vec: Any) -> list[int]:
     """One string vector's profile, or [] when this process cannot compute one.
 

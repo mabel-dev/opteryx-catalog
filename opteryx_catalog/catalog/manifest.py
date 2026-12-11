@@ -113,6 +113,15 @@ class ParquetManifestEntry:
     # every manifest written before this existed - "not computed", never
     # "matches nothing". Additive across files. See catalog/content_types.py.
     content_profiles: list[list[int]] = field(default_factory=list)
+    # Per-column EXACT sum of the non-null values, integer columns only
+    # (draken/ops/exact_sum.h - floats never get one), as the int128's two
+    # int64 halves the engine's manifest writer uses: sums_hi the high 64
+    # bits, sums_lo the low 64 bits' pattern read as signed. None where a
+    # column has no sum - not an integer, or a writer that could not compute
+    # one - and empty on every manifest written before this existed: "not
+    # computed", never 0.
+    sums_hi: list = field(default_factory=list)
+    sums_lo: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -139,6 +148,8 @@ class ParquetManifestEntry:
             "distinct_counts": self.distinct_counts,
             "row_group_count": self.row_group_count,
             "content_profiles": self.content_profiles,
+            "sums_hi": self.sums_hi,
+            "sums_lo": self.sums_lo,
         }
 
 
@@ -386,6 +397,47 @@ _VARIABLE_WIDTH_CATEGORIES = {"VARCHAR", "NVARCHAR", "VARBINARY", "ARRAY"}
 # (see draken_native.cpp) -- ARRAY has no byte-class concept, stays on the
 # boxed to_pylist()-length fallback below.
 _STRING_CATEGORIES = {"VARCHAR", "NVARCHAR", "VARBINARY"}
+# The columns that get an exact sum: the integer family, as the engine's
+# writer has it (native_manifest.hpp `is_integer`) - not DECIMAL, though
+# draken's exact_sum takes it.
+_INTEGER_CATEGORIES = {"INT8", "INT16", "INT32", "INT64", "UINT8", "UINT16", "UINT32", "UINT64"}
+_INT128_MIN = -(1 << 127)
+_INT128_MAX = (1 << 127) - 1
+
+
+def _vector_exact_sum(vec) -> int | None:
+    """The exact sum of an integer vector's non-null values, or None when this
+    draken has no `exact_sum` or the vector has no exact sum."""
+    exact_sum = getattr(vec, "exact_sum", None)
+    if exact_sum is None:
+        return None
+    try:
+        result = exact_sum()
+    except (TypeError, ValueError):
+        return None
+    return None if result is None else int(result[0])
+
+
+def _add_sum(total: int | None, part: int | None) -> int | None:
+    """`total + part`, or None once either is unknown or the sum leaves the
+    int128 the engine accumulates in (it drops the sum on overflow too)."""
+    if total is None or part is None:
+        return None
+    total += part
+    return total if _INT128_MIN <= total <= _INT128_MAX else None
+
+
+def _sum_halves(total: int | None) -> tuple:
+    """(sums_hi, sums_lo) for one column: the int128's high 64 bits and its low
+    64 bits' pattern as a signed int64 - the engine's encoding, bit for bit
+    (manifest_encode.hpp). (None, None) when there is no sum."""
+    if total is None:
+        return None, None
+    low = total & 0xFFFFFFFFFFFFFFFF
+    if low >= 1 << 63:
+        low -= 1 << 64
+    return total >> 64, low
+
 
 # Maps a rugo ParquetMetadata SchemaColumn.logical_type string (e.g.
 # "date32[day]", "timestamp[ms,UTC]", "decimal(10, 2)", "varchar") to the same
@@ -745,6 +797,8 @@ def build_parquet_manifest_entry_from_morsel(
     element_max_values: list = []
     element_min_k_hashes: list = []
     content_profiles: list = []
+    sums_hi: list = []
+    sums_lo: list = []
     uncompressed_size = 0
 
     for name in col_names:
@@ -783,6 +837,10 @@ def build_parquet_manifest_entry_from_morsel(
         content_profiles.append(
             content_types.profile_column(vec) if category in _STRING_CATEGORIES else []
         )
+        col_sum = _add_sum(0, _vector_exact_sum(vec)) if category in _INTEGER_CATEGORIES else None
+        col_hi, col_lo = _sum_halves(col_sum)
+        sums_hi.append(col_hi)
+        sums_lo.append(col_lo)
 
         col_bytes = _column_nbytes_estimate(morsel, name, vec)
         column_uncompressed.append(col_bytes)
@@ -813,6 +871,8 @@ def build_parquet_manifest_entry_from_morsel(
         element_max_values=element_max_values,
         element_min_k_hashes=element_min_k_hashes,
         content_profiles=content_profiles,
+        sums_hi=sums_hi,
+        sums_lo=sums_lo,
     )
 
     logger.debug(
@@ -1006,6 +1066,8 @@ class ParquetManifestEntryAccumulator:
                 # whether every row group had one (else the file gets none).
                 "content": content_types.ProfileSum(),
                 "content_ok": True,
+                # Integer columns: the exact sum so far, None once unknown.
+                "sum": 0 if self._categories[name] in _INTEGER_CATEGORIES else None,
             }
             for name in self._col_names
         }
@@ -1051,6 +1113,8 @@ class ParquetManifestEntryAccumulator:
             col_bytes = _column_nbytes_estimate(morsel, name, vec)
             acc["nbytes"] += col_bytes
             self._uncompressed += col_bytes
+            if acc["sum"] is not None:
+                acc["sum"] = _add_sum(acc["sum"], _vector_exact_sum(vec))
 
             if category in _COMPRESSIBLE_CATEGORIES:
                 # ordinalize() refuses ARRAY/VECTOR_FP16/DECIMAL128 - no
@@ -1151,6 +1215,8 @@ class ParquetManifestEntryAccumulator:
         element_min_values: list = []
         element_max_values: list = []
         element_min_k_hashes: list = []
+        sums_hi: list = []
+        sums_lo: list = []
 
         for name in self._col_names:
             field_ids.append(self._field_id_by_name.get(name))
@@ -1198,6 +1264,9 @@ class ParquetManifestEntryAccumulator:
             )
             element_min_k_hashes.append(_merge_min_k(acc["element_min_k_candidates"]))
             column_uncompressed.append(acc["nbytes"])
+            col_hi, col_lo = _sum_halves(acc["sum"])
+            sums_hi.append(col_hi)
+            sums_lo.append(col_lo)
 
         return ParquetManifestEntry(
             file_path=file_path,
@@ -1223,6 +1292,8 @@ class ParquetManifestEntryAccumulator:
             element_max_values=element_max_values,
             element_min_k_hashes=element_min_k_hashes,
             content_profiles=content_profiles,
+            sums_hi=sums_hi,
+            sums_lo=sums_lo,
         )
 
 
@@ -1410,6 +1481,13 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         # Empty for non-string columns and on every manifest written before
         # this existed - "not computed", never "matches nothing".
         "content_profiles": "ARRAY",
+        # Per-column exact integer sums as int128 halves (see
+        # ParquetManifestEntry.sums_hi); NULL cells where a column has none.
+        # Written by the engine's manifest writer too, which is why the
+        # catalog has to carry them: decoding its rows and re-encoding them
+        # here used to drop them.
+        "sums_hi": "ARRAY",
+        "sums_lo": "ARRAY",
     }
 
     # Normalize entries to match the column set above:
@@ -1449,6 +1527,8 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         e.setdefault("element_min_k_hashes", [])
         e.setdefault("distinct_counts", [])
         e.setdefault("content_profiles", [])
+        e.setdefault("sums_hi", [])
+        e.setdefault("sums_lo", [])
         # delete_file_path is a nullable VARCHAR: None IS the "no deletes"
         # value, so setdefault only ensures the key exists for the writer.
         e.setdefault("delete_file_path", None)
@@ -1548,6 +1628,8 @@ _ARRAY_COLUMN_SHAPES = {
     "element_min_k_hashes": (False, 2),
     "distinct_counts": (False, 1),
     "content_profiles": (False, 2),
+    "sums_hi": (False, 1),
+    "sums_lo": (False, 1),
 }
 
 
