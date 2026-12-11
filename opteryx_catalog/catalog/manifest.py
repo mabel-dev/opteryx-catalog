@@ -1561,7 +1561,7 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
     morsel = Morsel()
     for name, dtype in columns.items():
         values = [e.get(name) for e in normalized]
-        if name == "min_k_hashes":
+        if name in _UINT64_HASH_COLUMNS:
             # UINT64 leaf: xxhash values span the full unsigned range; a
             # signed leaf would read back negative above INT64_MAX and
             # corrupt min-k ordering.
@@ -1575,6 +1575,13 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
             # arithmetic quantity, so `int(h) & mask` recovers the true
             # uint64 (no-op for correct values, fixes legacy negatives)
             # and draken's UINT64 factory then accepts it.
+            #
+            # `element_min_k_hashes` is the same sketch over an ARRAY column's
+            # elements, so it takes the same path: with a signed leaf, any hash
+            # above INT64_MAX made the native constructor raise
+            # `RuntimeError: std::bad_cast`, which failed the encode for every
+            # dataset or result with a non-empty list column (`SHOW SNAPSHOTS`'
+            # `tags`).
             def _norm_col(col):
                 if col is None:
                     return None
@@ -1610,8 +1617,12 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
     return write_parquet(morsel, **WRITE_PARQUET_OPTIONS)
 
 
-# (VARCHAR leaf? else INT64, nesting depth) of every ARRAY manifest column but min_k_hashes,
-# as the encoder writes them from full data.
+# The two xxhash sketch columns: nested lists of full-range unsigned 64-bit hashes,
+# written with a UINT64 leaf and depth 2.
+_UINT64_HASH_COLUMNS = ("min_k_hashes", "element_min_k_hashes")
+
+# (VARCHAR leaf? else INT64, nesting depth) of every ARRAY manifest column but the
+# `_UINT64_HASH_COLUMNS`, as the encoder writes them from full data.
 _ARRAY_COLUMN_SHAPES = {
     "column_uncompressed_sizes_in_bytes": (False, 1),
     "null_counts": (False, 1),
@@ -1625,7 +1636,6 @@ _ARRAY_COLUMN_SHAPES = {
     "char_total_bytes": (False, 1),
     "element_min_values": (False, 1),
     "element_max_values": (False, 1),
-    "element_min_k_hashes": (False, 2),
     "distinct_counts": (False, 1),
     "content_profiles": (False, 2),
     "sums_hi": (False, 1),
