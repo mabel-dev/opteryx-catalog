@@ -198,24 +198,13 @@ def test_xb500_may_own_a_trigger_in_public():
     assert catalog.list_triggers("security.nvd_updates")[0]["runs-as"] == "xb500"
 
 
-def test_xb500_may_own_a_trigger_in_demo():
-    """`demo` is a house workspace on the same terms as `public`: reserved, and
-    writable only by the platform. Its materialized views refresh off copies
-    that tasks in `public` land there, and those refresh triggers are owned by
-    xb500."""
+def test_xb500_may_not_own_a_trigger_in_demo():
+    """`demo` was a house workspace until it was dropped in December 2026. The
+    name is still reserved, but nothing maintains it, so the exemption no
+    longer reaches it."""
     catalog = _catalog()
     catalog.workspace = "demo"
     _add_dataset(catalog, "security.nvd_vulnerabilities")
-    _add_dataset(catalog, "security.mv")
-
-    catalog.create_materialized_view(
-        "security.mv",
-        sql="SELECT 1",
-        source_tables=["security.nvd_vulnerabilities"],
-        author="xb500",
-    )
-    [trigger] = catalog.list_triggers("security.nvd_vulnerabilities")
-    assert trigger["runs-as"] == "xb500"
 
     with pytest.raises(PlatformIdentityOwnerRefused):
         catalog.create_trigger(
@@ -223,11 +212,11 @@ def test_xb500_may_own_a_trigger_in_demo():
             name="t",
             target_task="security.copy",
             kind="task",
-            author="federator",
+            author="xb500",
         )
 
 
-def test_the_house_exemption_names_only_public_and_demo():
+def test_the_house_exemption_names_only_public():
     catalog = _catalog()
     catalog.workspace = "samples"
     _add_dataset(catalog, "tpch_sf1.lineitem")

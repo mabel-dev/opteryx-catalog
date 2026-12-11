@@ -142,14 +142,13 @@ TRIGGERS_SUBCOLLECTION = "triggers"
 # two strings. If a third name is ever added, both lists move together.
 PLATFORM_IDENTITIES = frozenset({"federator", "xb500"})
 
-# The reserved workspaces the house maintains, and the identity that maintains
-# them. Together they are the one place the rule above cannot apply - see
-# `_assert_can_own`. `public` is curated open data; `demo` is the one workspace
-# readable without signing in, rebuilt from `public` by tasks and refreshed by
-# materialized views whose triggers this identity owns.
+# The workspace the house maintains, and the identity that maintains it.
+# Together they are the one place the rule above cannot apply - see
+# `_assert_can_own`. `public` is curated open data, readable by anyone through
+# the policies issued to `anonymous`. (`demo`, its anonymous copy, was dropped
+# in December 2026.)
 PUBLIC_WORKSPACE = "public"
-DEMO_WORKSPACE = "demo"
-HOUSE_WORKSPACES = frozenset({PUBLIC_WORKSPACE, DEMO_WORKSPACE})
+HOUSE_WORKSPACES = frozenset({PUBLIC_WORKSPACE})
 PUBLIC_MAINTENANCE_IDENTITY = "xb500"
 
 
@@ -161,11 +160,9 @@ def _assert_can_own(principal: str | None, what: str, *, workspace: str | None =
     and conflating the two would report "cannot be billed" for a damaged record.
 
     ONE EXEMPTION: `xb500` may own a TRIGGER in a house workspace
-    (`HOUSE_WORKSPACES`: `public` and `demo`). The rule assumes a billable owner
-    is always available and that reaching for a platform identity is a way of
-    dodging the bill. In a house workspace, neither half holds - the argument
-    below is made for `public` and holds for `demo` word for word: it is
-    reserved too, and only `xb500` can write it.
+    (`HOUSE_WORKSPACES`: `public`). The rule assumes a billable owner is always
+    available and that reaching for a platform identity is a way of dodging the
+    bill. In the house workspace, neither half holds.
 
     Reached only by passing `workspace`, which every trigger path does - a
     materialized view's refresh triggers are triggers, pinned and gated on
