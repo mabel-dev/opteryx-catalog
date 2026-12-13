@@ -248,7 +248,7 @@ def test_the_script_never_lists_clickbench_hits():
             return ["clickbench"]
 
         def list_datasets(self, collection):
-            return ["hits"]
+            return ["hits", "hits_rugo"]
 
     found = script._datasets(None, lambda ws: _Catalog(), ["benchmarks"], set())
     assert found == []

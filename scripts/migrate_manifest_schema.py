@@ -32,7 +32,8 @@ That commit leaves the manifest in the current layout too. The dry run reports
 each dataset's stale files and their bytes - what the refresh will read.
 
 Excluded. benchmarks:clickbench.hits is never touched - it is deliberately
-unoptimized (ALWAYS_EXCLUDED). `--exclude` adds others.
+unoptimized - and neither is clickbench.hits_rugo, whose strings yield no
+content profile (ALWAYS_EXCLUDED). `--exclude` adds others.
 
 Order. Datasets are migrated largest first (by `total-data-files` on their
 current snapshot), so the ones that would choke the fleet are done before the
@@ -71,8 +72,13 @@ RACE_ATTEMPTS = 5
 # Never migrated, whatever the arguments: datasets kept as they are on purpose.
 # benchmarks:clickbench.hits is the ClickBench table, deliberately left
 # unoptimized - a new snapshot on it, even one over the same files, is a change
-# to a benchmark fixture.
-ALWAYS_EXCLUDED = frozenset({("benchmarks", "clickbench.hits")})
+# to a benchmark fixture. benchmarks:clickbench.hits_rugo is its rugo-written
+# twin: its VARCHAR columns read as bytes and yield no content profile, so a
+# refresh can never make them current and every run would re-read its 10 GB
+# (2026-12-13).
+ALWAYS_EXCLUDED = frozenset(
+    {("benchmarks", "clickbench.hits"), ("benchmarks", "clickbench.hits_rugo")}
+)
 
 
 def _peak_rss_mb() -> float:
