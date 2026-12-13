@@ -77,6 +77,17 @@ EXPIRED_SNAPSHOT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 # every data file that snapshot references) in storage permanently.
 USER_SNAPSHOT_LOOKBACK = 10
 
+# How old the last user commit (and the version before it) may be and still be
+# protected from expiry. The lookback above counts LIVE snapshots, and expiration
+# itself holds that count small (opteryx.test.pypi_large sat at 6: current, one
+# retained, and the day's compaction commits), so on a dataset written once and
+# maintained forever the window never slides past the user commit and the pin
+# never lets go - along with every data file it names, including files
+# compaction replaced long ago. Wall-clock age is the one bound expiration
+# cannot hold still, so it is what makes "bounded" true.
+USER_SNAPSHOT_MAX_AGE_DAYS = 30
+USER_SNAPSHOT_MAX_AGE_MS = USER_SNAPSHOT_MAX_AGE_DAYS * 24 * 60 * 60 * 1000
+
 # Manifest orphan cleanup: only delete manifest files older than this (ms)
 MANIFEST_ORPHAN_MIN_AGE_MS = 24 * 60 * 60 * 1000  # 1 day
 
@@ -481,10 +492,27 @@ class SnapshotExpiration:
             # those would pin the version the dataset's owner has just retired -
             # while leaving the user commit the head actually rests on
             # unprotected, which is the one this exists to keep.
+            #
+            # ALSO bounded by age (USER_SNAPSHOT_MAX_AGE_DAYS): the lookback
+            # counts live snapshots, which expiration itself keeps small, so
+            # on its own it never lets go. See the constant.
+            user_pin_cutoff_ms = int(time.time() * 1000) - USER_SNAPSHOT_MAX_AGE_MS
             protected_user_snapshot = select_last_user_snapshot(
                 visible_history(current, snapshots),
                 lookback=USER_SNAPSHOT_LOOKBACK,
             )
+            if (
+                protected_user_snapshot is not None
+                and (protected_user_snapshot.timestamp_ms or 0) < user_pin_cutoff_ms
+                and protected_user_snapshot not in snapshots_to_keep
+            ):
+                logger.info(
+                    "Last user snapshot %s of %s is older than %d days; no longer protected",
+                    protected_user_snapshot.snapshot_id,
+                    identifier,
+                    USER_SNAPSHOT_MAX_AGE_DAYS,
+                )
+                protected_user_snapshot = None
             if (
                 protected_user_snapshot is not None
                 and protected_user_snapshot not in snapshots_to_keep
@@ -505,7 +533,14 @@ class SnapshotExpiration:
             # nothing a rollback or an audit would actually need. See
             # `SimpleDataset.previous_user_snapshot` for the walk.
             previous_version = self._previous_user_snapshot(dataset, identifier)
-            if previous_version is not None and previous_version not in snapshots_to_keep:
+            # Same age bound as the last user commit, for the same reason: the
+            # version before it is older still, so without a bound it is the
+            # one that would pin forever once the walk succeeds.
+            if (
+                previous_version is not None
+                and (previous_version.timestamp_ms or 0) >= user_pin_cutoff_ms
+                and previous_version not in snapshots_to_keep
+            ):
                 snapshots_to_keep.append(previous_version)
                 logger.info(
                     "Retaining previous version %s for %s (the version before the current one)",

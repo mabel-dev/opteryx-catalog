@@ -81,8 +81,8 @@ def _run(snapshots, head=None):
 
 def test_last_user_snapshot_is_retained_when_it_falls_outside_the_window():
     # One real write 30 days ago, then daily maintenance ever since.
-    snapshots = [_snap(1, 1, True, age_days=30)] + [
-        _snap(i, i, False, age_days=30 - i) for i in range(2, 6)
+    snapshots = [_snap(1, 1, True, age_days=10)] + [
+        _snap(i, i, False, age_days=10 - i * 0.1) for i in range(2, 6)
     ]
     keep, delete = _run(snapshots)
 
@@ -91,8 +91,8 @@ def test_last_user_snapshot_is_retained_when_it_falls_outside_the_window():
 
 
 def test_current_snapshot_is_still_retained():
-    snapshots = [_snap(1, 1, True, age_days=30)] + [
-        _snap(i, i, False, age_days=30 - i) for i in range(2, 6)
+    snapshots = [_snap(1, 1, True, age_days=10)] + [
+        _snap(i, i, False, age_days=10 - i * 0.1) for i in range(2, 6)
     ]
     keep, _delete = _run(snapshots)
 
@@ -165,3 +165,64 @@ def test_the_protected_user_commit_is_the_one_the_head_rests_on():
     keep, _delete = _run(snapshots, head=2)
 
     assert 1 in keep, "the user commit behind the head was not protected"
+
+
+# --- the pin must let go ---------------------------------------------------
+
+
+def _expire_once(snapshots, retention_days=0):
+    """One real expiration over `snapshots`; returns the ids that survive."""
+    ds = _FakeDataset(snapshots)
+    ds.metadata.maintenance_policy = {"retained-snapshot-age-days": retention_days}
+    captured = {}
+    expirer = SnapshotExpiration(_FakeCatalog(ds))
+
+    def _capture(identifier, dataset, to_delete, to_keep, **kwargs):
+        captured["keep"] = {s.snapshot_id for s in to_keep}
+        return {}
+
+    expirer._execute_expiration = _capture
+    expirer.expire_dataset("ops.test", dry_run=False)
+    return captured.get("keep", {s.snapshot_id for s in snapshots})
+
+
+def _chained(user_age_days, n_maintenance=4):
+    """A user commit followed by an unbroken chain of maintenance commits.
+
+    The live count stays at n_maintenance + 1, far under the lookback, which is
+    exactly what expiration leaves behind on opteryx.test.pypi_large.
+    """
+    snaps = [_snap(1, 1, True, age_days=user_age_days)]
+    for i in range(2, 2 + n_maintenance):
+        snap = _snap(i, i, False, age_days=1)
+        snap.parent_snapshot_id = i - 1
+        snaps.append(snap)
+    return snaps
+
+
+def test_the_lookback_alone_never_released_a_user_commit_under_a_small_live_count():
+    # Regression for the pin: a write-once dataset kept its user commit (and
+    # every file it names) for ever, because the lookback counts LIVE snapshots
+    # and expiration keeps those few.
+    assert 1 not in _expire_once(_chained(user_age_days=90))
+    assert 1 not in _expire_once(_chained(user_age_days=35))
+
+
+def test_chained_user_commit_inside_the_age_cap_is_still_protected():
+    assert 1 in _expire_once(_chained(user_age_days=25))
+
+
+def test_user_commit_inside_the_age_cap_is_still_protected_with_a_small_live_count():
+    snapshots = [_snap(1, 1, True, age_days=25)] + [
+        _snap(i, i, False, age_days=1) for i in range(2, 5)
+    ]
+    assert 1 in _expire_once(snapshots)
+
+
+def test_user_commit_past_the_age_cap_is_released_with_a_small_live_count():
+    snapshots = [_snap(1, 1, True, age_days=35)] + [
+        _snap(i, i, False, age_days=1) for i in range(2, 5)
+    ]
+    keep = _expire_once(snapshots)
+    assert 1 not in keep
+    assert 4 in keep

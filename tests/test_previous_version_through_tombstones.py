@@ -24,6 +24,7 @@ from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.exceptions import SnapshotMissingError
 
+_NOW_MS = int(time.time() * 1000) - 60_000  # recent: inside the user-commit age cap
 _LONG_AGO = int(time.time() * 1000) - EXPIRED_SNAPSHOT_RETENTION_MS - 1
 
 
@@ -90,7 +91,7 @@ class _Catalog:
 def _doc(sid, user, parent, expired=False):
     doc = {
         "snapshot-id": sid,
-        "timestamp-ms": sid,
+        "timestamp-ms": _NOW_MS + sid,
         "user-created": user,
         "parent-snapshot-id": parent,
         "operation-type": "add-files" if user else "compact",

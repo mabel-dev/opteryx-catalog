@@ -91,9 +91,9 @@ def test_previous_user_snapshot_is_retained():
     # user write (1) -> maintenance (2) -> user write (3), all old enough to
     # be outside the retention window on their own.
     snapshots = [
-        _snap(1, 1, True, age_days=90, parent=None),
-        _snap(2, 2, False, age_days=89, parent=1),
-        _snap(3, 3, True, age_days=88, parent=2),
+        _snap(1, 1, True, age_days=20, parent=None),
+        _snap(2, 2, False, age_days=19, parent=1),
+        _snap(3, 3, True, age_days=18, parent=2),
     ]
     keep, delete = _run(_dataset(snapshots))
 
@@ -107,9 +107,9 @@ def test_compacted_current_still_resolves_to_the_user_version_before_it():
     # is a compaction snapshot, byte-identical to (2)'s data, so "previous"
     # must resolve to (1), not to (2) treated naively as "the prior snapshot".
     snapshots = [
-        _snap(1, 1, True, age_days=90, parent=None),
-        _snap(2, 2, True, age_days=89, parent=1),
-        _snap(3, 3, False, age_days=88, parent=2),
+        _snap(1, 1, True, age_days=20, parent=None),
+        _snap(2, 2, True, age_days=19, parent=1),
+        _snap(3, 3, False, age_days=18, parent=2),
     ]
     keep, delete = _run(_dataset(snapshots))
 
@@ -120,8 +120,8 @@ def test_compacted_current_still_resolves_to_the_user_version_before_it():
 
 def test_no_previous_version_when_there_is_only_one_user_commit():
     snapshots = [
-        _snap(1, 1, True, age_days=90, parent=None),
-        _snap(2, 2, False, age_days=89, parent=1),
+        _snap(1, 1, True, age_days=20, parent=None),
+        _snap(2, 2, False, age_days=19, parent=1),
     ]
     keep, _delete = _run(_dataset(snapshots))
 
@@ -135,7 +135,7 @@ def test_missing_previous_version_does_not_abort_expiration():
     # (already expired out of history) - previous_user_snapshot() raises
     # SnapshotMissingError. Expiration must degrade, not blow up.
     snapshots = [
-        _snap(2, 2, True, age_days=89, parent=999),
+        _snap(2, 2, True, age_days=19, parent=999),
         _snap(3, 3, False, age_days=1, parent=2),
     ]
     dataset = _dataset(snapshots)
@@ -157,8 +157,8 @@ def test_unrelated_noise_snapshot_still_expires():
     # logic - the new "previous version" retention must stay scoped to the
     # head's own ancestry, not turn into "keep everything".
     snapshots = [
-        _snap(1, 1, True, age_days=90, parent=None),
-        _snap(2, 2, False, age_days=89, parent=1),
+        _snap(1, 1, True, age_days=20, parent=None),
+        _snap(2, 2, False, age_days=19, parent=1),
     ]
     _keep, delete = _run(_dataset(snapshots))
 
@@ -167,3 +167,18 @@ def test_unrelated_noise_snapshot_still_expires():
 
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])
+
+
+def test_previous_version_older_than_the_age_cap_is_released():
+    # user (1, 60d) -> user (2, 50d) -> compaction (3, head). Both user commits
+    # are past USER_SNAPSHOT_MAX_AGE_DAYS: the previous version must not pin
+    # its files for ever once the head has been compacted over it.
+    snapshots = [
+        _snap(1, 1, True, age_days=60, parent=None),
+        _snap(2, 2, True, age_days=50, parent=1),
+        _snap(3, 3, False, age_days=1, parent=2),
+    ]
+    keep, delete = _run(_dataset(snapshots))
+
+    assert 3 in keep
+    assert 1 in delete and 2 in delete
