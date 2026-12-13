@@ -461,7 +461,7 @@ def _previous_expired_message(identifier: str) -> str:
     return (
         f"The previous version of {identifier} has expired and can no longer be read. "
         f"Previous versions are kept for {USER_SNAPSHOT_MAX_AGE_DAYS} days; "
-        "use the current version, or a tag to keep a version for longer."
+        "use the current version, or tag a version to keep it indefinitely."
     )
 
 
