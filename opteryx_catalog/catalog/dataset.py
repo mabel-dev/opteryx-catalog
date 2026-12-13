@@ -937,6 +937,95 @@ class DataFileWriter:
             )
 
 
+# Column types whose manifest entries carry a content profile (`content_profiles`)
+# and an exact sum (`sums_hi`/`sums_lo`), by the stored type's base name - the
+# legacy spellings included, since schemas persisted before the canonical names
+# still carry them.
+_PROFILED_TYPE_NAMES = frozenset(
+    {"VARCHAR", "NVARCHAR", "VARBINARY", "STRING", "TEXT", "BLOB", "BYTES"}
+)
+_SUMMED_TYPE_NAMES = frozenset(
+    {
+        "INT8",
+        "INT16",
+        "INT32",
+        "INT64",
+        "UINT8",
+        "UINT16",
+        "UINT32",
+        "UINT64",
+        "INTEGER",
+        "INT",
+        "BIGINT",
+        "TINYINT",
+        "SMALLINT",
+    }
+)
+
+
+def _type_base_name(type_value) -> str:
+    """'TIMESTAMP[US]' -> 'TIMESTAMP', 'DECIMAL(10, 2)' -> 'DECIMAL'."""
+    name = str(getattr(type_value, "name", type_value) or "").upper()
+    return re.split(r"[\[(]", name, maxsplit=1)[0].strip()
+
+
+_WORKER_IO: dict = {}
+
+
+def _fresh_entry_for_file(io_class, path: str, field_id_by_name: dict) -> dict:
+    """Rebuild one data file's manifest entry from its bytes. Module-level so a
+    process pool can run it: each worker process builds one IO of `io_class`
+    (no-argument constructor, as `GcsFileIO` and `FileIO` have) and keeps it."""
+    io = _WORKER_IO.get(io_class)
+    if io is None:
+        io = _WORKER_IO[io_class] = io_class()
+    return _fresh_entry_from_io(io, path, field_id_by_name)
+
+
+def _fresh_entry_from_io(io, path: str, field_id_by_name: dict) -> dict:
+    with io.new_input(path).open() as f:
+        data = f.read()
+    fresh = build_parquet_manifest_entry_from_bytes(
+        data, path, len(data), field_id_by_name=field_id_by_name
+    ).to_dict()
+    # The data file knows nothing of merge-on-read deletes; the commit takes
+    # them from the head's entry, never from here.
+    fresh.pop("delete_file_path", None)
+    fresh.pop("deleted_record_count", None)
+    return fresh
+
+
+def _entry_lacks_statistics(entry: dict, wanted: list) -> bool:
+    """Whether a manifest entry is missing a statistic today's builders write:
+    a content profile of the current pattern-set VERSION for a string column, or
+    an exact sum for an integer column. `wanted` is ``[(field_id, schema
+    position, "profile" | "sum"), ...]``. A column the file does not carry (by
+    field id) and an empty file need nothing."""
+    if int(entry.get("record_count") or 0) <= 0:
+        return False
+    field_ids = entry.get("field_ids") or []
+    position_of = {}
+    for position, fid in enumerate(field_ids):
+        if fid is not None and int(fid) not in position_of:
+            position_of[int(fid)] = position
+    profiles = entry.get("content_profiles") or []
+    sums_hi = entry.get("sums_hi") or []
+    for field_id, schema_position, kind in wanted:
+        if position_of:
+            position = position_of.get(field_id) if field_id is not None else schema_position
+        else:
+            position = schema_position
+        if position is None:
+            continue
+        if kind == "profile":
+            profile = profiles[position] if position < len(profiles) else None
+            if not profile or int(profile[0]) != content_types.VERSION:
+                return True
+        elif (sums_hi[position] if position < len(sums_hi) else None) is None:
+            return True
+    return False
+
+
 @dataclass
 class SimpleDataset(Dataset):
     # This catalog's own stats builder writes ordinal keys -- see
@@ -4539,6 +4628,227 @@ class SimpleDataset(Dataset):
         self._publish(snap)
 
         return snapshot_id
+
+    def statistics_to_refresh(self) -> tuple[list[dict], list[dict]]:
+        """(every current manifest entry, the entries missing a statistic today's
+        builders write - see `_entry_lacks_statistics`). Reads the manifest
+        uncached; reads no data file."""
+        from .manifest import read_manifest_rows
+
+        prev = self.snapshot(None)
+        if prev is None or not getattr(prev, "manifest_list", None):
+            return [], []
+        with self.io.new_input(prev.manifest_list).open() as f:
+            rows = read_manifest_rows(f.read())
+        wanted = []
+        schema = self.schema()
+        for position, column in enumerate(schema.columns if schema is not None else ()):
+            base = _type_base_name(getattr(column, "type", None))
+            kind = (
+                "profile"
+                if base in _PROFILED_TYPE_NAMES
+                else "sum"
+                if base in _SUMMED_TYPE_NAMES
+                else None
+            )
+            if kind is not None:
+                wanted.append((getattr(column, "id", None), position, kind))
+        return rows, [row for row in rows if _entry_lacks_statistics(row, wanted)]
+
+    def refresh_stale_statistics(
+        self,
+        agent: str,
+        workers: int = 8,
+        processes: bool = False,
+        progress=None,
+        worker_io=None,
+        max_inflight_bytes: int | None = None,
+    ) -> int | None:
+        """Recompute the statistics of every file whose manifest entry lacks one
+        today's builders write (content profiles, exact sums), and commit them -
+        ANALYZE for only the files that need it, read in parallel.
+
+        `refresh_manifest` re-reads EVERY file, one at a time, and commits on the
+        head it started from: on a large dataset that is hours, and any commit
+        landing meanwhile throws all of it away. Here only stale files are read,
+        `workers` at a time (memory: about `workers` data files at once), and
+        `processes=True` reads them in a process pool instead of threads: the
+        builder holds the GIL for most of a file (8 threads measured 1.7x one),
+        so only processes use a large machine; each worker makes its own IO
+        by calling `worker_io` (a no-argument factory; `type(self.io)` by default).
+        `max_inflight_bytes` caps the data-file bytes being read at once (largest
+        files first); without it, memory is about `workers` files. The commit is rebuilt on whatever the head is when the reads finish: the
+        current manifest with each refreshed file's entry substituted, matched
+        by path and size, so files added meanwhile keep theirs and files removed
+        meanwhile stay removed. A lost pointer race re-commits; it never re-reads.
+
+        The whole manifest is re-encoded, so this also leaves it in the current
+        layout (`migrate_manifest_schema`). Returns the new snapshot id, or None
+        when there was nothing to refresh and the layout was already current.
+
+        Raises ManifestRefreshError, committing nothing, if any stale file cannot
+        be read; RuntimeError if this process cannot compute content profiles
+        (no tyran) while a string column needs them.
+        """
+        from concurrent.futures import FIRST_COMPLETED
+        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import wait
+
+        from opteryx_catalog.exceptions import ManifestRefreshError
+
+        _, stale = self.statistics_to_refresh()
+        if not stale:
+            return self.migrate_manifest_schema(agent=agent)
+        if content_types.profile_config() is None:
+            raise RuntimeError(
+                f"{self.identifier}: this process has no tyran pattern set, so a "
+                "refresh would compute no content profiles; run it where tyran and "
+                "a draken with pattern_profile are installed"
+            )
+
+        field_id_by_name = self._field_id_by_name()
+
+        refreshed: dict[str, dict] = {}
+        failures: list = []
+        if processes:
+            import multiprocessing
+
+            # Never fork: the parent holds Firestore/GCS client threads, and a
+            # forked child inherits their locks mid-use. forkserver where the
+            # platform has it (Linux), else spawn.
+            methods = multiprocessing.get_all_start_methods()
+            context = multiprocessing.get_context(
+                "forkserver" if "forkserver" in methods else "spawn"
+            )
+            pool = ProcessPoolExecutor(max_workers=max(1, int(workers)), mp_context=context)
+            io_class = worker_io or type(self.io)
+
+            def _submit(e):
+                return pool.submit(
+                    _fresh_entry_for_file, io_class, e["file_path"], field_id_by_name
+                )
+        else:
+            pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
+
+            def _submit(e):
+                return pool.submit(_fresh_entry_from_io, self.io, e["file_path"], field_id_by_name)
+
+        # Memory follows the files being read, not the worker count: a reader
+        # holds its whole file and decodes it, so sixteen 3 GB TPC-H files at
+        # once is far past a 64 GB machine. Admit files while the bytes in
+        # flight stay under the budget (always at least one, so a file bigger
+        # than the budget still runs - alone).
+        budget = int(max_inflight_bytes) if max_inflight_bytes else None
+        queue = sorted(stale, key=lambda e: -int(e.get("file_size_in_bytes") or 0))
+        in_flight: dict = {}
+        inflight_bytes = 0
+        done_count = 0
+        with pool:
+            while queue or in_flight:
+                while queue and len(in_flight) < max(1, int(workers)):
+                    size = int(queue[0].get("file_size_in_bytes") or 0)
+                    if budget is not None and in_flight and inflight_bytes + size > budget:
+                        break
+                    entry = queue.pop(0)
+                    in_flight[_submit(entry)] = (entry, size)
+                    inflight_bytes += size
+                finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    entry, size = in_flight.pop(future)
+                    inflight_bytes -= size
+                    done_count += 1
+                    try:
+                        refreshed[entry["file_path"]] = future.result()
+                    except Exception as exc:  # noqa: BLE001 - collected, then raised below
+                        failures.append((entry["file_path"], exc))
+                    if progress is not None:
+                        progress(done_count, len(stale))
+        if failures:
+            detail = "; ".join(f"{path}: {exc}" for path, exc in failures[:20])
+            raise ManifestRefreshError(
+                f"refresh_stale_statistics: {len(failures)} of {len(stale)} file(s) "
+                f"could not be read; nothing was committed. {detail}"
+            )
+        return self._commit_refreshed_statistics(refreshed, agent)
+
+    def _commit_refreshed_statistics(self, refreshed: dict[str, dict], agent: str) -> int | None:
+        """Commit `refreshed` (path -> fresh entry) onto the CURRENT head,
+        re-reading the head after every lost race. None when no refreshed file
+        is in the head any more."""
+        from .manifest import read_manifest_rows
+
+        dataset = self
+        for attempt in range(1, ADD_FILES_COMMIT_ATTEMPTS + 3):
+            if attempt > 1:
+                dataset = self.catalog.load_dataset(self.identifier)
+            head = dataset.snapshot(None)
+            with dataset.io.new_input(head.manifest_list).open() as f:
+                rows = read_manifest_rows(f.read())
+            entries, replaced = [], 0
+            for row in rows:
+                fresh = refreshed.get(row.get("file_path"))
+                if fresh is not None and int(fresh.get("file_size_in_bytes") or 0) == int(
+                    row.get("file_size_in_bytes") or 0
+                ):
+                    fresh = dict(fresh)
+                    fresh["delete_file_path"] = row.get("delete_file_path")
+                    fresh["deleted_record_count"] = row.get("deleted_record_count") or 0
+                    entries.append(fresh)
+                    replaced += 1
+                else:
+                    entries.append(row)
+            if not replaced:
+                return None
+
+            snapshot_id = dataset._allocate_snapshot_id()
+            manifest_path = dataset.catalog.write_manifest_bytes(
+                snapshot_id, encode_parquet_manifest(entries), dataset.metadata.location
+            )
+            summary = {
+                "added-data-files": 0,
+                "added-files-size": 0,
+                "added-data-size": 0,
+                "added-records": 0,
+                "deleted-data-files": 0,
+                "deleted-files-size": 0,
+                "deleted-data-size": 0,
+                "deleted-records": 0,
+                **dataset._totals_from_entries(entries),
+                "agent-committer": {
+                    "timestamp": int(time.time() * 1000),
+                    "action": "statistics-refresh",
+                    "agent": agent,
+                    "refreshed-files": replaced,
+                },
+            }
+            snap = Snapshot(
+                snapshot_id=snapshot_id,
+                timestamp_ms=getattr(head, "timestamp_ms", snapshot_id),
+                author=getattr(head, "author", None),
+                sequence_number=dataset._next_sequence_number(),
+                user_created=False,
+                operation_type="statistics-refresh",
+                parent_snapshot_id=dataset.metadata.current_snapshot_id,
+                manifest_list=manifest_path,
+                schema_id=dataset.metadata.current_schema_id,
+                commit_message=f"statistics refreshed for {replaced} file(s)",
+                summary=summary,
+            )
+            dataset._stamp_provenance(snap, [], None)
+            dataset.metadata.snapshots.append(snap)
+            dataset._advance_current_snapshot(snapshot_id)
+            try:
+                dataset._publish(snap)
+            except SnapshotRaceError:
+                logger.info("%s: statistics refresh lost a race; re-committing", self.identifier)
+                continue
+            if dataset is not self:
+                self._metadata = dataset.metadata
+            return snapshot_id
+        raise SnapshotRaceError(
+            f"{self.identifier}: the statistics refresh lost every race; nothing was committed"
+        )
 
     def migrate_manifest_schema(self, agent: str) -> int | None:
         """Re-encode the current manifest in today's manifest layout, over the

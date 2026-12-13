@@ -21,6 +21,16 @@ layout lacked read as "not computed". No data file is read. Triggers do not
 fire. Datasets already in the current layout are skipped, so a re-run is a
 no-op for everything finished - the run can be stopped and restarted.
 
+--refresh-statistics. A layout migration only adds the new columns: every
+file written before them carries "not computed" there, and one such file is
+enough for `describe()` to drop a column's content type. With this flag each
+dataset's stale files - those missing a current content profile on a string
+column or an exact sum on an integer one - are re-read and their entries
+rebuilt (`SimpleDataset.refresh_stale_statistics`, ANALYZE for just those
+files), `--workers` processes at a time; memory is about that many data files.
+That commit leaves the manifest in the current layout too. The dry run reports
+each dataset's stale files and their bytes - what the refresh will read.
+
 Excluded. benchmarks:clickbench.hits is never touched - it is deliberately
 unoptimized (ALWAYS_EXCLUDED). `--exclude` adds others.
 
@@ -124,6 +134,44 @@ def _datasets(client, catalogs, workspaces, only, excluded=ALWAYS_EXCLUDED):
     return sized
 
 
+def _refresh_one(catalog, identifier, apply, workers, max_inflight_bytes=None):
+    """('current' | 'would-refresh' | 'would-migrate' | the new snapshot id, detail)."""
+    from opteryx_catalog.catalog.manifest import manifest_needs_migration
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
+    for attempt in range(1, RACE_ATTEMPTS + 1):
+        dataset = catalog.load_dataset(identifier)
+        if not apply:
+            rows, stale = dataset.statistics_to_refresh()
+            if stale:
+                stale_bytes = sum(int(r.get("file_size_in_bytes") or 0) for r in stale)
+                return "would-refresh", (len(stale), len(rows), stale_bytes)
+            snap = dataset.snapshot(None)
+            if snap is None or not getattr(snap, "manifest_list", None):
+                return "current", None
+            with dataset.io.new_input(snap.manifest_list).open() as f:
+                data = f.read()
+            return ("would-migrate" if manifest_needs_migration(data) else "current"), len(data)
+
+        def _progress(done, total):
+            if done == total or done % 50 == 0:
+                print(f"      read {done}/{total} stale file(s), peak rss {_peak_rss_mb():.0f} MB")
+
+        try:
+            snapshot_id = dataset.refresh_stale_statistics(
+                agent=AGENT,
+                workers=workers,
+                processes=True,
+                progress=_progress,
+                max_inflight_bytes=max_inflight_bytes,
+            )
+        except SnapshotRaceError:
+            print(f"      lost every race to other commits (attempt {attempt}); reloading")
+            continue
+        return ("current" if snapshot_id is None else snapshot_id), None
+    raise RuntimeError(f"{identifier}: lost {RACE_ATTEMPTS} races in a row; try it again later")
+
+
 def _migrate_one(catalog, identifier, apply):
     """('current' | 'would-migrate' | the new snapshot id, manifest bytes or None)."""
     from opteryx_catalog.catalog.manifest import manifest_needs_migration
@@ -166,6 +214,24 @@ def main() -> int:
         action="append",
         metavar="WORKSPACE:COLLECTION.NAME",
         help="never touch this dataset (repeatable; benchmarks:clickbench.hits always is)",
+    )
+    parser.add_argument(
+        "--refresh-statistics",
+        action="store_true",
+        help="also re-read files missing content profiles / exact sums (see above)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=os.cpu_count() or 4,
+        help="processes reading data files with --refresh-statistics (default: CPUs)",
+    )
+    parser.add_argument(
+        "--max-inflight-gb",
+        type=float,
+        default=8.0,
+        help="data-file GB being read at once with --refresh-statistics (default 8: "
+        "a file is held whole and decoded, measured at 3-5x its size, so about 40 GB)",
     )
     parser.add_argument("--apply", action="store_true", help="commit the migrations")
     args = parser.parse_args()
@@ -212,23 +278,40 @@ def main() -> int:
     datasets = _datasets(client, catalogs, workspaces, only, excluded)
     print(f"{len(datasets)} dataset(s), largest first\n")
 
-    tally = {"current": 0, "would-migrate": 0, "migrated": 0, "failed": 0}
+    tally = {"current": 0, "would-refresh": 0, "would-migrate": 0, "migrated": 0, "failed": 0}
+    stale_total = 0
     for workspace, identifier, total_files in datasets:
         started = time.monotonic()
         try:
-            outcome, manifest_bytes = _migrate_one(catalogs(workspace), identifier, args.apply)
+            if args.refresh_statistics:
+                outcome, detail = _refresh_one(
+                    catalogs(workspace),
+                    identifier,
+                    args.apply,
+                    args.workers,
+                    int(args.max_inflight_gb * 1e9),
+                )
+            else:
+                outcome, detail = _migrate_one(catalogs(workspace), identifier, args.apply)
         except Exception as exc:
             tally["failed"] += 1
             print(f"  FAILED {workspace}:{identifier} ({total_files} files): {exc}")
             _clear_caches()
             continue
         elapsed = time.monotonic() - started
-        if outcome in ("current", "would-migrate"):
+        if outcome in ("current", "would-migrate", "would-refresh"):
             tally[outcome] += 1
             if outcome == "would-migrate":
                 print(
                     f"  needs migration  {workspace}:{identifier}  ({total_files} files, "
-                    f"manifest {manifest_bytes / 1e6:.1f} MB compressed)"
+                    f"manifest {detail / 1e6:.1f} MB compressed)"
+                )
+            elif outcome == "would-refresh":
+                stale, files, stale_bytes = detail
+                stale_total += stale_bytes
+                print(
+                    f"  needs refresh    {workspace}:{identifier}  ({stale}/{files} files stale, "
+                    f"{stale_bytes / 1e9:.2f} GB to read)"
                 )
         else:
             tally["migrated"] += 1
@@ -239,10 +322,11 @@ def main() -> int:
         _clear_caches()
 
     print(
-        f"\n{tally['current']} current, {tally['would-migrate']} need migration, "
+        f"\n{tally['current']} current, {tally['would-refresh']} need a statistics refresh "
+        f"({stale_total / 1e9:.1f} GB to read), {tally['would-migrate']} need migration, "
         f"{tally['migrated']} migrated, {tally['failed']} failed"
     )
-    if not args.apply and tally["would-migrate"]:
+    if not args.apply and (tally["would-migrate"] or tally["would-refresh"]):
         print("DRY RUN - nothing written. Re-run with --apply.")
     return 1 if tally["failed"] else 0
 
