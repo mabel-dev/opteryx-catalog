@@ -1701,6 +1701,45 @@ def _manifest_schema(data: bytes) -> tuple:
     )
 
 
+_CURRENT_SCHEMA: tuple | None = None
+
+
+def current_manifest_schema() -> tuple:
+    """The column layout `encode_parquet_manifest` writes today, as
+    `_manifest_schema` reports it. Data-independent: every ARRAY column's leaf
+    and depth is pinned (`_ARRAY_COLUMN_SHAPES`), so an entry of empty lists
+    encodes the same layout as a full one."""
+    global _CURRENT_SCHEMA
+    if _CURRENT_SCHEMA is None:
+        probe = ParquetManifestEntry(
+            file_path="probe",
+            file_format="parquet",
+            record_count=0,
+            file_size_in_bytes=0,
+            uncompressed_size_in_bytes=0,
+            column_uncompressed_sizes_in_bytes=[],
+            null_counts=[],
+            min_k_hashes=[],
+            histogram_counts=[],
+            histogram_bins=0,
+            min_values=[],
+            max_values=[],
+            min_lengths=[],
+            max_lengths=[],
+        ).to_dict()
+        _CURRENT_SCHEMA = _manifest_schema(encode_parquet_manifest([probe]))
+    return _CURRENT_SCHEMA
+
+
+def manifest_needs_migration(data: bytes) -> bool:
+    """Whether manifest `data` is in an older encoder's layout - so the next
+    commit could not append to it (`append_manifest_entries`) and would decode
+    and re-encode it whole instead. A manifest with no row groups has nothing
+    to migrate."""
+    schema = _manifest_schema(data)
+    return bool(schema) and schema != current_manifest_schema()
+
+
 def append_manifest_entries(parent: bytes, entries: list[dict]) -> bytes | None:
     """`parent` with `entries` appended as new row groups, without decoding `parent`.
 

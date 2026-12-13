@@ -4540,6 +4540,103 @@ class SimpleDataset(Dataset):
 
         return snapshot_id
 
+    def migrate_manifest_schema(self, agent: str) -> int | None:
+        """Re-encode the current manifest in today's manifest layout, over the
+        SAME files, as a new snapshot. Returns its id, or None when the manifest
+        is already current (or the dataset has none).
+
+        When the encoder's column set changes, the next commit to a dataset can
+        no longer append to its manifest and decodes and re-encodes it whole
+        (`add_files`). For a very large manifest that is gigabytes of memory in
+        whichever service happens to commit next. This does that re-encode once,
+        on purpose, somewhere sized for it (scripts/migrate_manifest_schema.py).
+
+        No data file is read and no statistic is recomputed: every row is
+        carried as stored, columns the old layout lacked become "not computed".
+        The rows are checked before anything is written - same files, same
+        order, and the result in the current layout.
+
+        Operation ``statistics-refresh``, ``user_created=False``: it changes no
+        rows, so it fires no triggers, and it is rebase-safe for a concurrent
+        append. A concurrent commit that moves the pointer first makes this one
+        raise SnapshotRaceError and write no snapshot; reload and call again.
+        """
+        from .manifest import encode_parquet_manifest
+        from .manifest import manifest_file_paths
+        from .manifest import manifest_needs_migration
+        from .manifest import read_manifest_rows
+
+        prev = self.snapshot(None)
+        if prev is None or not getattr(prev, "manifest_list", None):
+            return None
+        # Uncached, like refresh_manifest: this is what storage holds.
+        with self.io.new_input(prev.manifest_list).open() as f:
+            data = f.read()
+        if not manifest_needs_migration(data):
+            return None
+
+        rows = read_manifest_rows(data)
+        paths = manifest_file_paths(data)
+        del data
+        migrated = encode_parquet_manifest(rows)
+        if manifest_file_paths(migrated) != paths:
+            raise ValueError(
+                f"{self.identifier}: the re-encoded manifest does not hold the same "
+                "files in the same order; nothing was written"
+            )
+        if manifest_needs_migration(migrated):
+            raise ValueError(
+                f"{self.identifier}: the re-encoded manifest is still not in the "
+                "current layout; nothing was written"
+            )
+        del rows
+
+        snapshot_id = self._allocate_snapshot_id()
+        manifest_path = self.catalog.write_manifest_bytes(
+            snapshot_id, migrated, self.metadata.location
+        )
+        del migrated
+
+        parent_summary = dict(getattr(prev, "summary", None) or {})
+        summary = {key: value for key, value in parent_summary.items() if key.startswith("total-")}
+        summary.update(
+            {
+                "added-data-files": 0,
+                "added-files-size": 0,
+                "added-data-size": 0,
+                "added-records": 0,
+                "deleted-data-files": 0,
+                "deleted-files-size": 0,
+                "deleted-data-size": 0,
+                "deleted-records": 0,
+                "agent-committer": {
+                    "timestamp": int(time.time() * 1000),
+                    "action": "manifest-schema-migration",
+                    "agent": agent,
+                },
+            }
+        )
+        snap = Snapshot(
+            snapshot_id=snapshot_id,
+            # The same instant as the parent, as refresh_manifest does: the
+            # data did not change, so time travel to any moment answers as before.
+            timestamp_ms=getattr(prev, "timestamp_ms", snapshot_id),
+            author=getattr(prev, "author", None),
+            sequence_number=self._next_sequence_number(),
+            user_created=False,
+            operation_type="statistics-refresh",
+            parent_snapshot_id=self.metadata.current_snapshot_id,
+            manifest_list=manifest_path,
+            schema_id=self.metadata.current_schema_id,
+            commit_message="manifest re-encoded in the current manifest layout",
+            summary=summary,
+        )
+        self._stamp_provenance(snap, [], None)
+        self.metadata.snapshots.append(snap)
+        self._advance_current_snapshot(snapshot_id)
+        self._publish(snap)
+        return snapshot_id
+
     def truncate(
         self,
         author: str | None = None,
