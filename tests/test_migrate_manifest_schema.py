@@ -238,3 +238,17 @@ def test_the_script_retries_a_lost_race_then_migrates():
     assert not manifest_needs_migration(dataset.io.mapping[dataset.snapshot(None).manifest_list])
     # a re-run is a no-op
     assert _script()._migrate_one(loader, "tests_temp.migrate", apply=True)[0] == "current"
+
+
+def test_the_script_never_lists_clickbench_hits():
+    script = _script()
+
+    class _Catalog:
+        def list_collections(self):
+            return ["clickbench"]
+
+        def list_datasets(self, collection):
+            return ["hits"]
+
+    found = script._datasets(None, lambda ws: _Catalog(), ["benchmarks"], set())
+    assert found == []

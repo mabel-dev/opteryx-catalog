@@ -21,6 +21,9 @@ layout lacked read as "not computed". No data file is read. Triggers do not
 fire. Datasets already in the current layout are skipped, so a re-run is a
 no-op for everything finished - the run can be stopped and restarted.
 
+Excluded. benchmarks:clickbench.hits is never touched - it is deliberately
+unoptimized (ALWAYS_EXCLUDED). `--exclude` adds others.
+
 Order. Datasets are migrated largest first (by `total-data-files` on their
 current snapshot), so the ones that would choke the fleet are done before the
 long tail.
@@ -55,6 +58,12 @@ import time
 AGENT = "scripts/migrate_manifest_schema"
 RACE_ATTEMPTS = 5
 
+# Never migrated, whatever the arguments: datasets kept as they are on purpose.
+# benchmarks:clickbench.hits is the ClickBench table, deliberately left
+# unoptimized - a new snapshot on it, even one over the same files, is a change
+# to a benchmark fixture.
+ALWAYS_EXCLUDED = frozenset({("benchmarks", "clickbench.hits")})
+
 
 def _peak_rss_mb() -> float:
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -77,15 +86,26 @@ def _clear_caches() -> None:
     gc.collect()
 
 
-def _datasets(client, catalogs, workspaces, only):
+def _datasets(client, catalogs, workspaces, only, excluded=ALWAYS_EXCLUDED):
     """(workspace, identifier, total_files) for every dataset in scope."""
+    from opteryx_catalog.exceptions import WorkspaceNotFound
+
     found = []
     for workspace in workspaces:
-        catalog = catalogs(workspace)
+        try:
+            catalog = catalogs(workspace)
+        except WorkspaceNotFound:
+            # A top-level Firestore collection that is not a workspace (no
+            # `$properties`): service data such as telemetry_ingest_keys.
+            print(f"  - {workspace}: not a workspace, skipped")
+            continue
         for collection in catalog.list_collections():
             for name in catalog.list_datasets(collection):
                 identifier = f"{collection}.{name}"
                 if only and (workspace, identifier) not in only:
+                    continue
+                if (workspace, identifier) in excluded:
+                    print(f"  - {workspace}:{identifier}: excluded, skipped")
                     continue
                 found.append((workspace, identifier))
     sized = []
@@ -141,6 +161,12 @@ def main() -> int:
         metavar="WORKSPACE:COLLECTION.NAME",
         help="limit to a dataset (repeatable)",
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        metavar="WORKSPACE:COLLECTION.NAME",
+        help="never touch this dataset (repeatable; benchmarks:clickbench.hits always is)",
+    )
     parser.add_argument("--apply", action="store_true", help="commit the migrations")
     args = parser.parse_args()
 
@@ -171,13 +197,19 @@ def main() -> int:
         if not identifier:
             parser.error(f"--dataset {spec!r}: expected WORKSPACE:COLLECTION.NAME")
         only.add((workspace, identifier))
+    excluded = set(ALWAYS_EXCLUDED)
+    for spec in args.exclude or ():
+        workspace, _, identifier = spec.partition(":")
+        if not identifier:
+            parser.error(f"--exclude {spec!r}: expected WORKSPACE:COLLECTION.NAME")
+        excluded.add((workspace, identifier))
     workspaces = sorted(
         set(args.workspace or ()) | {workspace for workspace, _ in only}
         or {c.id for c in client.collections() if not c.id.startswith("$")}
     )
 
     print(f"listing datasets in {len(workspaces)} workspace(s)...")
-    datasets = _datasets(client, catalogs, workspaces, only)
+    datasets = _datasets(client, catalogs, workspaces, only, excluded)
     print(f"{len(datasets)} dataset(s), largest first\n")
 
     tally = {"current": 0, "would-migrate": 0, "migrated": 0, "failed": 0}
