@@ -277,3 +277,12 @@ def test_the_byte_budget_bounds_files_in_flight():
     one_file = max(int(e["file_size_in_bytes"]) for e in entries)
     assert dataset.refresh_stale_statistics(agent="test", workers=4, max_inflight_bytes=one_file)
     assert state["peak"] == 1
+
+
+def test_a_binary_column_without_a_profile_is_not_stale():
+    """The builder yields no profile for most binary values, so a refreshed
+    file still has none; counting it stale re-reads it on every run."""
+    files, (entry,) = _data_files(1)
+    dataset, _ = _typed_dataset([dict(entry, content_profiles=[[], []])], files)
+    dataset.metadata.schemas[-1]["columns"][1]["type"] = "VARBINARY"
+    assert dataset.statistics_to_refresh()[1] == []

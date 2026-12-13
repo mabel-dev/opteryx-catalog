@@ -937,13 +937,15 @@ class DataFileWriter:
             )
 
 
-# Column types whose manifest entries carry a content profile (`content_profiles`)
-# and an exact sum (`sums_hi`/`sums_lo`), by the stored type's base name - the
-# legacy spellings included, since schemas persisted before the canonical names
-# still carry them.
-_PROFILED_TYPE_NAMES = frozenset(
-    {"VARCHAR", "NVARCHAR", "VARBINARY", "STRING", "TEXT", "BLOB", "BYTES"}
-)
+# Column types whose stale entries a refresh re-reads for a content profile
+# (`content_profiles`), and for an exact sum (`sums_hi`/`sums_lo`), by the
+# stored type's base name - the legacy spellings included, since schemas
+# persisted before the canonical names still carry them. Binary columns are
+# left out of the first: the builder tries them, but binary values (hashes,
+# record ids) mostly yield no profile, so a refreshed file still has none and
+# every refresh would re-read it for nothing - 425 of common_crawl's 436 files
+# on 2026-12-13, through one VARBINARY column.
+_PROFILED_TYPE_NAMES = frozenset({"VARCHAR", "NVARCHAR", "STRING", "TEXT"})
 _SUMMED_TYPE_NAMES = frozenset(
     {
         "INT8",
