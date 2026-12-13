@@ -70,6 +70,7 @@ from .exceptions import PropertyGraphAlreadyExists
 from .exceptions import PropertyGraphNotFound
 from .exceptions import RenameTooLarge
 from .exceptions import SnapshotAncestryTooDeep
+from .exceptions import PreviousVersionExpired
 from .exceptions import SnapshotMissingError
 from .exceptions import TagAlreadyExists
 from .exceptions import TagLimitExceeded
@@ -8092,7 +8093,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         try:
             previous = dataset.previous_user_snapshot()
-        except (SnapshotMissingError, SnapshotAncestryTooDeep) as exc:
+        except (SnapshotMissingError, PreviousVersionExpired, SnapshotAncestryTooDeep) as exc:
             # Neither is fatal to a listing. The first means the previous
             # version has expired, the second that the walk gave up; in both
             # cases there is no snapshot in this listing to label, so the row

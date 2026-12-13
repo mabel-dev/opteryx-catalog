@@ -625,6 +625,17 @@ class SnapshotAncestryTooDeep(CatalogError):
     """
 
 
+class PreviousVersionExpired(ValueError, CatalogError):
+    """`VERSION AS OF PREVIOUS` named a version that has aged out of retention.
+
+    A caller-facing condition, not a platform failure, so NOT Alertable: the
+    previous version is only kept for a bounded time (see
+    `USER_SNAPSHOT_MAX_AGE_DAYS`), and asking for it afterwards is an ordinary
+    question with an ordinary answer. A ValueError so a reader of SQL gets the
+    message as a statement error rather than a 5xx.
+    """
+
+
 class SnapshotRaceError(CatalogError):
     """Raised when a commit's parent snapshot is no longer the dataset's current one.
 

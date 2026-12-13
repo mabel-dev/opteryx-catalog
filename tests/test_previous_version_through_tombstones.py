@@ -22,7 +22,7 @@ from opteryx_catalog.catalog.expiration import SnapshotExpiration
 from opteryx_catalog.catalog.metadata import SNAPSHOT_EXPIRED_AT_KEY
 from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
-from opteryx_catalog.exceptions import SnapshotMissingError
+from opteryx_catalog.exceptions import PreviousVersionExpired
 
 _NOW_MS = int(time.time() * 1000) - 60_000  # recent: inside the user-commit age cap
 _LONG_AGO = int(time.time() * 1000) - EXPIRED_SNAPSHOT_RETENTION_MS - 1
@@ -152,14 +152,14 @@ def test_an_expired_previous_version_is_reported_as_expired():
         snapshot_id=1, timestamp_ms=1, user_created=True, manifest_list="manifest-1.parquet"
     )
 
-    with pytest.raises(SnapshotMissingError, match="snapshot 1"):
+    with pytest.raises(PreviousVersionExpired, match="has expired"):
         dataset.previous_user_snapshot()
 
 
 def test_a_purged_link_is_an_error_not_no_previous_version():
     # Before the fix a missing link on the head side answered None: "this is the
     # earliest version of its data", which is false.
-    with pytest.raises(SnapshotMissingError, match="no record"):
+    with pytest.raises(PreviousVersionExpired, match="has expired"):
         _pypi_large(missing=("4",)).previous_user_snapshot()
 
 

@@ -24,7 +24,7 @@ from opteryx_catalog.catalog.dataset import SimpleDataset
 from opteryx_catalog.catalog.expiration import SnapshotExpiration
 from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
-from opteryx_catalog.exceptions import SnapshotMissingError
+from opteryx_catalog.exceptions import PreviousVersionExpired
 
 _DAY_MS = 24 * 60 * 60 * 1000
 
@@ -140,7 +140,7 @@ def test_missing_previous_version_does_not_abort_expiration():
     ]
     dataset = _dataset(snapshots)
 
-    with pytest.raises(SnapshotMissingError):
+    with pytest.raises(PreviousVersionExpired):
         # Sanity check: previous_user_snapshot() itself does raise here.
         dataset.previous_user_snapshot()
 

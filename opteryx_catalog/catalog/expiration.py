@@ -39,8 +39,10 @@ import time
 
 from ..alerts import report as _alert
 from ..exceptions import ManifestProtectionError
+from ..exceptions import PreviousVersionExpired
 from ..exceptions import SnapshotAncestryTooDeep
 from ..exceptions import SnapshotMissingError
+from .dataset import USER_SNAPSHOT_MAX_AGE_DAYS
 from .dataset import select_last_user_snapshot
 from .dataset import visible_history
 from .metadata import SNAPSHOT_EXPIRED_AT_KEY
@@ -85,7 +87,7 @@ USER_SNAPSHOT_LOOKBACK = 10
 # never lets go - along with every data file it names, including files
 # compaction replaced long ago. Wall-clock age is the one bound expiration
 # cannot hold still, so it is what makes "bounded" true.
-USER_SNAPSHOT_MAX_AGE_DAYS = 30
+# (defined in dataset.py, where the PREVIOUS error message quotes it)
 USER_SNAPSHOT_MAX_AGE_MS = USER_SNAPSHOT_MAX_AGE_DAYS * 24 * 60 * 60 * 1000
 
 # Manifest orphan cleanup: only delete manifest files older than this (ms)
@@ -343,7 +345,7 @@ class SnapshotExpiration:
             return set()
         try:
             _previous, lineage = dataset.previous_version_lineage()
-        except (SnapshotMissingError, SnapshotAncestryTooDeep) as exc:
+        except (SnapshotMissingError, PreviousVersionExpired, SnapshotAncestryTooDeep) as exc:
             logger.info(
                 "No lineage to keep for %s, purging its tombstones by age alone: %s",
                 identifier,
@@ -380,7 +382,7 @@ class SnapshotExpiration:
             return None
         try:
             return getter()
-        except (SnapshotMissingError, SnapshotAncestryTooDeep) as exc:
+        except (SnapshotMissingError, PreviousVersionExpired, SnapshotAncestryTooDeep) as exc:
             logger.info(
                 "Could not determine the previous version of %s for retention: %s",
                 identifier,

@@ -20,7 +20,7 @@ from opteryx_catalog.catalog.dataset import SimpleDataset
 from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.exceptions import SnapshotAncestryTooDeep
-from opteryx_catalog.exceptions import SnapshotMissingError
+from opteryx_catalog.exceptions import PreviousVersionExpired
 
 
 def _snap(sid, user_created, parent=None, op=None):
@@ -230,7 +230,7 @@ def test_an_expired_ancestor_is_reported_rather_than_called_absent():
     history = [_snap(2, True, parent=1)]
     ds = _dataset(history, head_id=2, catalog=_FakeCatalog(history))
 
-    with pytest.raises(SnapshotMissingError):
+    with pytest.raises(PreviousVersionExpired):
         ds.previous_user_snapshot()
 
 
@@ -308,3 +308,18 @@ def test_a_history_with_no_parent_links_falls_back_to_ordering():
     seen = visible_history(history[1], history)
 
     assert {s.snapshot_id for s in seen} == {1, 2}
+
+
+def test_expired_previous_version_message_is_friendly_and_not_alertable():
+    from opteryx_catalog.exceptions import Alertable
+
+    history = [_snap(2, True, parent=1)]
+    ds = _dataset(history, head_id=2, catalog=_FakeCatalog(history))
+
+    with pytest.raises(PreviousVersionExpired) as caught:
+        ds.previous_user_snapshot()
+
+    message = str(caught.value)
+    assert "has expired" in message and "30 days" in message
+    assert not isinstance(caught.value, Alertable)
+    assert isinstance(caught.value, ValueError)

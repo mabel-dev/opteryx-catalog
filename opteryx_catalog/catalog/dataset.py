@@ -17,6 +17,7 @@ from ..audit import emit_audit
 from ..exceptions import AddFilesReadError
 from ..exceptions import ForeignFilePathError
 from ..exceptions import ManifestReadError
+from ..exceptions import PreviousVersionExpired
 from ..exceptions import SnapshotAncestryTooDeep
 from ..exceptions import SnapshotMissingError
 from ..exceptions import SnapshotRaceError
@@ -448,6 +449,20 @@ def _as_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+# How long expiration keeps the last user commit, and the version before it,
+# once they are no longer inside the dataset's own retention window. Lives here
+# so the message that says so and the rule that enforces it cannot drift.
+USER_SNAPSHOT_MAX_AGE_DAYS = 30
+
+
+def _previous_expired_message(identifier: str) -> str:
+    return (
+        f"The previous version of {identifier} has expired and can no longer be read. "
+        f"Previous versions are kept for {USER_SNAPSHOT_MAX_AGE_DAYS} days; "
+        "use the current version, or a tag to keep a version for longer."
+    )
 
 
 def snapshot_ancestry(head: Snapshot | None, snapshots: list[Snapshot]) -> list[Snapshot]:
@@ -1370,17 +1385,21 @@ class SimpleDataset(Dataset):
         the gap between two user commits is normally zero to a few maintenance
         commits. `SnapshotAncestryTooDeep` bounds the pathological case.
         """
-        previous, _lineage = self.previous_version_lineage()
+        try:
+            previous, _lineage = self.previous_version_lineage()
+        except SnapshotMissingError as exc:
+            # A link in the chain has been purged: the version before the
+            # current one aged out long enough ago that its records went too.
+            # To the reader that is the same fact as an expired previous
+            # version, and it is not a platform failure.
+            raise PreviousVersionExpired(_previous_expired_message(self.identifier)) from exc
         if previous is None:
             return None
 
         if previous.expired_at_ms is not None:
             # There IS a previous version, we just cannot read it, and saying
             # "there is none" would be a different and wrong answer.
-            raise SnapshotMissingError(
-                f"The previous version of {self.identifier}, snapshot "
-                f"{previous.snapshot_id}, has expired and can no longer be read."
-            )
+            raise PreviousVersionExpired(_previous_expired_message(self.identifier))
         return previous
 
     def previous_version_lineage(self) -> tuple[Snapshot | None, list[Snapshot]]:
