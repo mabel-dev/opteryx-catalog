@@ -55,8 +55,12 @@ def _sum(*profiles) -> ct.ProfileSum:
 
 
 def test_the_set_has_room_to_grow():
-    # Masks are 31 bits at most (tyran::set::kMaxPatterns): 13 used.
+    # Masks are 31 bits at most (tyran::set::kMaxPatterns): 19 used.
     assert len(ct.PATTERNS) <= 31
+    # Every readable version checked a prefix of today's patterns.
+    assert ct.PATTERN_COUNTS[ct.VERSION] == len(ct.PATTERNS)
+    counts = [ct.PATTERN_COUNTS[v] for v in sorted(ct.PATTERN_COUNTS)]
+    assert counts == sorted(counts) and counts[-1] <= len(ct.PATTERNS)
     assert len(ct.BIT) == len(ct.PATTERNS)
     for name in ct.TYPES:
         assert name in ct.BIT
@@ -129,6 +133,92 @@ def test_a_full_sketch_is_an_estimate():
     result = ct.classify(_sum(_profile({0: 50_000}, sketch=[step * (i + 1) for i in range(32)])))
     assert result["list_element_distinct_exact"] is False
     assert 30_000 < result["list_element_distinct_count"] < 32_000
+
+
+# ---------------------------------------------------------------- versions
+
+_V2_TYPES = {"date", "timestamp", "integer", "number"}
+
+
+def test_an_older_profile_is_read_as_a_prefix():
+    old = _profile({_key(("cve",)): 10}, version=2)
+    new = _profile({_key(("cve",)): 5}, version=ct.VERSION)
+    total = _sum(old, new)
+    assert total.version == 2 and total.known_patterns == 13
+    result = ct.classify(total)
+    assert result["content_type"] == "cve"
+    assert set(result["content_types_unchecked"]) == _V2_TYPES
+    # A sum is as old as its oldest profile, so it round-trips as one.
+    assert total.profile()[0] == 2
+    assert ct.is_readable(total.profile())
+
+
+def test_a_pattern_an_old_profile_predates_is_never_named():
+    """The v2 file's dates carry no date bit: unknown, not "not a date"."""
+    old = _profile({0: 50}, version=2)
+    new = _profile({_key(("date", "timestamp")): 50})
+    result = ct.classify(_sum(old, new))
+    assert result["content_type"] is None
+    assert "date" not in result["content_shares"]
+    assert "date" in result["content_types_unchecked"]
+    assert ct.classify(_sum(new))["content_type"] == "date"
+    assert ct.classify(_sum(new))["content_types_unchecked"] == []
+
+
+def test_version_one_is_not_read():
+    assert not ct.is_readable([1, 0, 0, 0, 0])
+    assert ct.is_readable(_profile({0: 1}, version=2))
+
+
+# ---------------------------------------------------------------- patterns
+
+_PATTERN = {name: pattern for name, pattern in ct.PATTERNS}
+
+
+@pytest.mark.parametrize(
+    ("name", "matches", "misses"),
+    [
+        (
+            "integer",
+            ["0", "7", "-12", "+3", "9007199254740993"],
+            ["007", "1.0", "1,234", "", "1e3"],
+        ),
+        ("number", ["0", "-1.5", ".5", "3.0", "1e10", "6.02E+23"], ["01.5", "1.", "1,234", "NaN"]),
+        (
+            "grouped_integer",
+            ["1,234", "-12,345,678", "999,000"],
+            ["1234", "1,23", "0,123", "1, 234", "1,234.5"],
+        ),
+        ("grouped_decimal", ["1,234.5", "-12,345,678.90"], ["1,234", "1234.5", "1,23.4", "1,234."]),
+        (
+            "date",
+            ["2024-01-31", "1999-12-01"],
+            ["2024-13-01", "2024-1-1", "20240101", "2024/01/01"],
+        ),
+        (
+            "timestamp",
+            [
+                "2024-01-31",
+                "2024-01-31T12:30",
+                "2024-01-31 23:59:59.123",
+                "2024-01-31T00:00:00Z",
+                "2024-01-31T00:00:00+05:30",
+                "2024-01-31T00:00:00-0800",
+            ],
+            ["2024-01-31T24:00", "2024-01-31T12", "12:30:00"],
+        ),
+    ],
+)
+def test_the_new_patterns_match_whole_values(name, matches, misses):
+    """Python's re as a stand-in for tyran's whole-value match: the patterns
+    use only syntax the two read alike."""
+    import re
+
+    pattern = re.compile(_PATTERN[name])
+    for value in matches:
+        assert pattern.fullmatch(value.encode()), (name, value)
+    for value in misses:
+        assert not pattern.fullmatch(value.encode()), (name, value)
 
 
 # ---------------------------------------------------------------- classify
@@ -208,6 +298,94 @@ def test_ties_go_to_the_more_specific_type():
     # Every value matches both mac and ipv6 (a colon-separated MAC can).
     result = ct.classify(_sum(_profile({_key(("mac", "ipv6")): 10})))
     assert result["content_type"] == "mac"
+
+
+def test_integers_recommend_a_cast():
+    result = ct.classify(_sum(_profile({_key(("integer", "number")): 95, 0: 5})))
+    assert result["content_type"] == "integer"
+    assert result["cast_to"] == "INTEGER"
+    assert result["thousands_separator"] is None
+
+
+def test_some_fractions_make_it_a_number():
+    counts = {_key(("integer", "number")): 50, _key(("number",)): 50}
+    result = ct.classify(_sum(_profile(counts)))
+    assert result["content_type"] == "number"
+    assert result["cast_to"] == "DOUBLE"
+
+
+def test_dates_and_timestamps():
+    dates = {_key(("date", "timestamp")): 100}
+    assert ct.classify(_sum(_profile(dates)))["cast_to"] == "DATE"
+    mixed = {_key(("date", "timestamp")): 50, _key(("timestamp",)): 50}
+    result = ct.classify(_sum(_profile(mixed)))
+    assert (result["content_type"], result["cast_to"]) == ("timestamp", "TIMESTAMP")
+
+
+def test_a_list_of_integers_is_not_cast():
+    """ "1,2,3": a list whose elements are integers, not grouped digits."""
+    counts = {
+        _key(("integer", "number")): 60,
+        _key(("comma_list",), ("integer", "number")): 40,
+    }
+    result = ct.classify(_sum(_profile(counts, list_values=40, list_elements=120)))
+    assert result["content_type"] == "integer"
+    assert result["list_delimiter"] == ","
+    assert result["cast_to"] is None
+    assert result["thousands_separator"] is None
+
+
+# "1,234": both groups are integers. "4,000.5": "000.5" is no number, so
+# the element mask has nothing - classify reads the value mask.
+_GROUPED_INT = _key(("grouped_integer", "comma_list"), ("integer", "number"))
+_GROUPED_DEC = _key(("grouped_decimal", "comma_list"), ())
+
+
+def test_grouped_numbers_are_numbers_not_lists():
+    """ "1,234,567": the writer splits it, the column says it is one number."""
+    counts = {_GROUPED_INT: 60, _key(("integer", "number")): 25, 0: 15}
+    result = ct.classify(_sum(_profile(counts, list_values=60, list_elements=150)))
+    assert result["content_type"] == "integer"
+    assert result["content_type_share"] == 0.85
+    assert result["thousands_separator"] == ","
+    assert result["list_delimiter"] is None
+    assert result["cast_to"] == "INTEGER"
+
+
+def test_grouped_decimals_are_numbers():
+    counts = {_GROUPED_DEC: 50, _key(("number",)): 40, 0: 10}
+    result = ct.classify(_sum(_profile(counts, list_values=50, list_elements=100)))
+    assert (result["content_type"], result["cast_to"]) == ("number", "DOUBLE")
+    assert result["thousands_separator"] == ","
+
+
+def test_too_few_numbers_leave_grouped_values_as_lists():
+    counts = {_GROUPED_INT: 50, 0: 50}
+    result = ct.classify(_sum(_profile(counts, list_values=50, list_elements=100)))
+    assert result["thousands_separator"] is None
+    assert result["list_delimiter"] == ","
+
+
+def test_mostly_ungrouped_comma_lists_are_lists():
+    """Grouped values among lists that mostly are not: "1,22,333"-style data."""
+    counts = {
+        _GROUPED_INT: 20,
+        _key(("comma_list",), ("integer", "number")): 70,
+        _key(("integer", "number")): 10,
+    }
+    result = ct.classify(_sum(_profile(counts, list_values=90, list_elements=270)))
+    assert result["thousands_separator"] is None
+    assert result["list_delimiter"] == ","
+    assert result["content_type"] == "integer"
+    assert result["cast_to"] is None
+
+
+def test_grouped_numbers_need_every_pattern_checked():
+    old = _profile({_key(("comma_list",)): 1}, version=2)
+    new = _profile({_GROUPED_INT: 99})
+    result = ct.classify(_sum(old, new))
+    assert result["thousands_separator"] is None
+    assert result["list_delimiter"] == ","
 
 
 def test_tab_lists_are_lists_too():
@@ -293,6 +471,14 @@ def test_describe_reports_nothing_for_another_pattern_set_version():
     f2 = [_profile({_key(("cve",)): 20}, version=ct.VERSION + 1), []]
     desc = _describe([f1, f2])
     assert "content_type" not in desc["name"]
+
+
+def test_describe_merges_an_older_version():
+    f1 = [_profile({_key(("cve",)): 10}, version=2), []]
+    f2 = [_profile({_key(("cve",)): 20}), []]
+    desc = _describe([f1, f2])
+    assert desc["name"]["content_type"] == "cve"
+    assert "integer" in desc["name"]["content_types_unchecked"]
 
 
 def test_an_all_null_file_needs_no_profile():
@@ -402,6 +588,28 @@ def test_real_identifiers():
     assert _classify_values(["::1", "fe80::1ff:fe23:4567:890a"])["content_type"] == "ipv6"
     assert _classify_values(["1.2.3", "v10.0.0-rc.1+build.5"])["content_type"] == "semver"
     assert _classify_values(['{"a": 1}', "[1, 2, 3]"])["content_type"] == "json"
+
+
+@native
+def test_real_numbers_and_dates():
+    assert _classify_values(["1", "-22", "333"])["cast_to"] == "INTEGER"
+    assert _classify_values(["1.5", "2", "-3e4"])["cast_to"] == "DOUBLE"
+    assert _classify_values(["2024-01-02", "1999-12-31"])["cast_to"] == "DATE"
+    assert _classify_values(["2024-01-02T10:00:00Z", "2024-01-03"])["cast_to"] == "TIMESTAMP"
+    assert _classify_values(["01234", "00501"])["content_type"] is None
+
+
+@native
+def test_real_grouped_numbers():
+    result = _classify_values(["1,234", "12,345,678", "999", "4,000,000"])
+    assert result["content_type_share"] == 1.0
+    assert result["content_type"] == "integer"
+    assert result["thousands_separator"] == ","
+    assert result["list_delimiter"] is None
+    decimals = _classify_values(["1,234.5", "4,000,000.25", "7.5"])
+    assert (decimals["content_type"], decimals["cast_to"]) == ("number", "DOUBLE")
+    lists = _classify_values(["1,2,3", "4,5", "6"])
+    assert lists["list_delimiter"] == "," and lists["thousands_separator"] is None
 
 
 @native

@@ -25,11 +25,18 @@ READ TIME. `classify` turns the merged counts into a content type, a list
 delimiter, and the share of values behind each. The thresholds live here, not
 in the data, so they can change without rewriting anything.
 
-VERSIONING. The pattern list is `VERSION`. Changing, adding or reordering a
-pattern changes what the bits mean, so it MUST bump `VERSION`: counts are only
-merged with counts of the same version, and a file profiled under another
-version counts as not profiled. Patterns are appended, never reordered, so
-older readers of a newer version could at least be taught to read a prefix.
+VERSIONING. The pattern list is `VERSION`. Adding a pattern MUST bump
+`VERSION` and record the new pattern count in `PATTERN_COUNTS`. Patterns are
+appended, never changed or reordered, so a profile of an older version is a
+PREFIX of today's: its bits mean what they meant, and the bits it predates are
+not "no match" but "never checked". So older profiles still merge: a sum
+knows the patterns every profile in it checked (`ProfileSum.known_patterns`),
+and `classify` names only types whose patterns are known - a column with some
+files profiled before `date` existed gets the old types, never a wrong "not a
+date". No file has to be re-read for a new pattern; files written from now on
+carry it, and a refresh upgrades old ones if ever wanted. Changing or
+reordering a pattern would break the prefix, so it is not done: add a new one.
+Version 1 (no element sketch) is not read: its files are refreshed.
 
 ABSENCE. Profiling needs tyran (`compile_set`) and a draken with
 `Vector.pattern_profile`. Without either, columns get no profile - an empty
@@ -44,13 +51,19 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# 1: masks and list counts. 2: adds the element sketch.
-VERSION = 2
+# 1: masks and list counts. 2: adds the element sketch. 3: adds the number
+# and ISO date patterns.
+VERSION = 3
+
+# Patterns each readable VERSION checked: PATTERNS[:n]. Every version here
+# shares one layout; a version missing from it is not read.
+PATTERN_COUNTS = {2: 13, 3: 19}
 
 # Hashes kept in the element sketch; the kernel's kSketchSize.
 SKETCH_SIZE = 32
 
 _HEX4 = rb"[0-9a-fA-F]{1,4}"
+_ISO_DATE = rb"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
 
 # (name, pattern). Each pattern is matched against the WHOLE value. tyran's
 # set tier takes no case-insensitive matching and no assertions, which is why
@@ -70,6 +83,27 @@ PATTERNS: tuple[tuple[str, bytes], ...] = (
     ("json", rb"(?s)\s*(?:\{.*\}|\[.*\])\s*"),
     ("comma_list", rb"[^\s,]+(?:, ?[^\s,]+)+"),
     ("tab_list", rb"[^\t]+(?:\t[^\t]+)+"),
+    # --- version 3 ---
+    # No leading zeros, so zip codes and zero-padded ids stay strings.
+    ("integer", rb"[+-]?(?:0|[1-9]\d*)"),
+    # Any plain decimal number, integers included: integer is its subset.
+    # `(?:e|E)`, not `[eE]`: tyran reads a class of one letter's two cases as
+    # case-insensitive matching, which a set refuses.
+    ("number", rb"[+-]?(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)(?:(?:e|E)[+-]?\d+)?"),
+    # 1,234,567 and 1,234.5 - comma thousands separators in blocks of three.
+    # They also match comma_list, so such values are split as lists when
+    # written; `classify` decides from the whole column which they are. Two
+    # patterns because the split groups cannot say it: "000" is no integer.
+    ("grouped_integer", rb"[+-]?[1-9]\d{0,2}(?:,\d{3})+"),
+    ("grouped_decimal", rb"[+-]?[1-9]\d{0,2}(?:,\d{3})+\.\d+"),
+    # ISO 8601 extended dates only, and a datetime is a date with an optional
+    # time and offset - so date is timestamp's subset, as integer is number's.
+    ("date", _ISO_DATE),
+    (
+        "timestamp",
+        _ISO_DATE
+        + rb"(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?",
+    ),
 )
 
 BIT = {name: i for i, (name, _) in enumerate(PATTERNS)}
@@ -92,8 +126,21 @@ TYPES: tuple[str, ...] = (
     "email",
     "url",
     "semver",
+    "date",
+    "timestamp",
+    "integer",
+    "number",
     "json",
 )
+
+# The type a string column of each content type could be cast to. A
+# recommendation only: nothing is ever cast automatically.
+CAST_TO = {
+    "date": "DATE",
+    "timestamp": "TIMESTAMP",
+    "integer": "INTEGER",
+    "number": "DOUBLE",
+}
 
 # A type is named when at least this share of the column's values match it -
 # every element, for a list value.
@@ -101,10 +148,15 @@ TYPE_SHARE = 0.9
 # A column is a list when at least this share of its values are lists. Low on
 # purpose: most rows of a list column often hold one element (NVD `cwes`).
 LIST_SHARE = 0.05
+# Values like "1,234" are either a number with a thousands separator or a list
+# of two numbers; the column decides. They are numbers when at least this
+# share of the comma lists are grouped numbers AND, with the plain numbers,
+# they are at least this share of all values. A probability call: a column of
+# three-digit codes ("200,404") reads as grouped numbers too.
+GROUPED_NUMBER_SHARE = 0.8
 
 _SPLITS = [(BIT[name], ord(delim)) for name, delim in LIST_DELIMITERS]
 _NO_SPLIT_MASK = sum(1 << BIT[name] for name in NO_SPLIT)
-_MASK32 = 0xFFFFFFFF
 
 # A profile is [VERSION, list_values, list_elements, element_bytes, sketch_len,
 # hash * sketch_len, key, count, ...]:
@@ -169,9 +221,20 @@ def profile_column(vec: Any) -> list[int]:
     return out
 
 
+def is_readable(profile: Iterable[int] | None) -> bool:
+    """Whether `ProfileSum.add` would take this profile: present, well formed,
+    and of a version in PATTERN_COUNTS. An older readable version is not
+    stale: it lacks only the newer patterns, which `classify` leaves unnamed."""
+    return ProfileSum().add(profile)
+
+
 class ProfileSum:
-    """Sums profiles of the current VERSION. Used per file across row groups
-    (writer) and per column across files (`describe()`)."""
+    """Sums profiles of any readable version (PATTERN_COUNTS). Used per file
+    across row groups (writer) and per column across files (`describe()`).
+
+    `version` is the oldest version folded in, and `known_patterns` the
+    patterns that version checked: bits past it are unknown in the sum, as
+    in the oldest profile."""
 
     def __init__(self) -> None:
         self.counts: dict[int, int] = {}
@@ -179,10 +242,15 @@ class ProfileSum:
         self.list_elements = 0
         self.element_bytes = 0
         self.sketch: list[int] = []
+        self.version = VERSION
+
+    @property
+    def known_patterns(self) -> int:
+        return PATTERN_COUNTS[self.version]
 
     def add(self, profile: Iterable[int] | None) -> bool:
         """Fold one profile in. False - and nothing folded - when it is
-        missing, malformed, or of another version."""
+        missing, malformed, or of a version that is not read."""
         values = list(profile or ())
         if len(values) < _HEADER:
             return False
@@ -190,12 +258,13 @@ class ProfileSum:
             values = [int(v) for v in values]
         except (TypeError, ValueError):
             return False
-        if values[0] != VERSION:
+        if values[0] not in PATTERN_COUNTS:
             return False
         sketch_len = values[4]
         pairs = _HEADER + sketch_len
         if not 0 <= sketch_len <= SKETCH_SIZE or pairs > len(values) or (len(values) - pairs) % 2:
             return False
+        self.version = min(self.version, values[0])
         self.list_values += values[1]
         self.list_elements += values[2]
         self.element_bytes += values[3]
@@ -210,8 +279,9 @@ class ProfileSum:
         return sum(self.counts.values())
 
     def profile(self) -> list[int]:
-        """Back to the stored layout."""
-        out = [VERSION, self.list_values, self.list_elements, self.element_bytes]
+        """Back to the stored layout, as the oldest version folded in: a sum is
+        only as complete as its least complete profile."""
+        out = [self.version, self.list_values, self.list_elements, self.element_bytes]
         out.append(len(self.sketch))
         out.extend(self.sketch)
         for key in sorted(self.counts):
@@ -240,33 +310,65 @@ def classify(total: ProfileSum) -> dict:
 
     - ``content_type``: the TYPES entry that at least TYPE_SHARE of values
       match (every element, for a list value), highest share first, ties in
-      TYPES order; None when none does.
+      TYPES order; None when none does. Only types the sum's profiles all
+      checked are candidates - see ``content_types_unchecked``.
     - ``content_type_share``: that share (None with no type).
+    - ``cast_to``: for a date, timestamp, integer or number column that is not
+      a list, the type it could be cast to (CAST_TO); None otherwise. A
+      recommendation: nothing is cast.
+    - ``thousands_separator``: "," when the column's numbers are written with
+      comma thousands separators ("1,234,567") - strip them before a cast;
+      None otherwise. Such a column is a number column, not a comma list
+      (GROUPED_NUMBER_SHARE).
     - ``list_delimiter``: "," or "\\t" when at least LIST_SHARE of values are
       lists split on it; None otherwise.
     - ``list_share``: the share of values that are lists on that delimiter
       (the larger of the two when neither qualifies).
     - ``list_element_avg_bytes``: mean trimmed bytes per element of the list
       values, when there are any.
-    - ``content_shares``: {type: share} for every TYPES entry with any match.
+    - ``content_shares``: {type: share} for every checked TYPES entry with any
+      match.
+    - ``content_types_unchecked``: TYPES entries some file's profile predates
+      (an older VERSION), so they can be neither named nor ruled out; empty
+      when every file checked every type.
     - ``list_element_count``: elements over all values - each list value's
       elements, plus one per other value.
     - ``list_element_distinct_count`` / ``list_element_distinct_exact``: the
       distinct elements among them, from the sketch; exact or an estimate.
+
+    The element counters and the sketch count the pieces of a grouped number
+    ("1", "234") as list elements: the writer splits it, and only the column
+    as a whole says it was a number.
     """
     values = total.value_count
     if values <= 0:
         return {}
+    known = total.known_patterns
 
     def _share(count: int) -> float:
         return round(count / values, 6)
 
+    def _checked(name: str) -> bool:
+        return BIT[name] < known
+
+    def _count(value_bits: int = 0, element_bits: int = 0, without: int = 0) -> int:
+        """Values whose value mask has every bit of `value_bits` and none of
+        `without`, and whose element mask has every bit of `element_bits`."""
+        return sum(
+            c
+            for key, c in total.counts.items()
+            if (key >> 32) & value_bits == value_bits
+            and not (key >> 32) & without
+            and key & element_bits == element_bits
+        )
+
     shares: dict[str, float] = {}
     for name in TYPES:
-        bit = 1 << BIT[name]
-        matched = sum(c for key, c in total.counts.items() if (key & _MASK32) & bit)
-        if matched:
-            shares[name] = _share(matched)
+        if _checked(name):
+            matched = _count(element_bits=1 << BIT[name])
+            if matched:
+                shares[name] = _share(matched)
+    unchecked = [name for name in TYPES if not _checked(name)]
 
     distinct, exact = sketch_cardinality(total.sketch)
 
@@ -277,15 +379,35 @@ def classify(total: ProfileSum) -> dict:
         if share >= TYPE_SHARE and share > best:
             content_type, best = name, share
 
+    def _lists(name: str, without: int = 0) -> int:
+        return _count(value_bits=1 << BIT[name], without=_NO_SPLIT_MASK | without)
+
+    # Grouped numbers: "1,234" is a number or a two-element list, and only
+    # the column can say which.
+    thousands_separator = None
+    grouped_int_bit = 1 << BIT["grouped_integer"]
+    grouped_bit = grouped_int_bit | 1 << BIT["grouped_decimal"]
+    if all(_checked(n) for n in ("grouped_integer", "grouped_decimal", "number", "comma_list")):
+        grouped_ints = _count(value_bits=grouped_int_bit)
+        grouped = grouped_ints + _count(value_bits=1 << BIT["grouped_decimal"])
+        plain = _count(value_bits=1 << BIT["number"])
+        if (
+            grouped
+            and grouped >= GROUPED_NUMBER_SHARE * _lists("comma_list")
+            and grouped + plain >= GROUPED_NUMBER_SHARE * values
+        ):
+            thousands_separator = ","
+            integers = grouped_ints + _count(value_bits=1 << BIT["integer"])
+            if integers >= GROUPED_NUMBER_SHARE * values:
+                content_type, best = "integer", _share(integers)
+            else:
+                content_type, best = "number", _share(grouped + plain)
+
     list_delimiter = None
     list_share = 0.0
     for name, delim in LIST_DELIMITERS:
-        bit = 1 << BIT[name]
-        split = sum(
-            c
-            for key, c in total.counts.items()
-            if ((key >> 32) & bit) and not ((key >> 32) & _NO_SPLIT_MASK)
-        )
+        # A column of grouped numbers is not a comma list of their groups.
+        split = _lists(name, without=grouped_bit if thousands_separator else 0)
         share = _share(split)
         if share > list_share:
             list_share = share
@@ -294,12 +416,15 @@ def classify(total: ProfileSum) -> dict:
     return {
         "content_type": content_type,
         "content_type_share": best if content_type else None,
+        "cast_to": CAST_TO.get(content_type) if list_delimiter is None else None,
+        "thousands_separator": thousands_separator,
         "list_delimiter": list_delimiter,
         "list_share": list_share,
         "list_element_avg_bytes": (
             round(total.element_bytes / total.list_elements, 3) if total.list_elements else None
         ),
         "content_shares": shares,
+        "content_types_unchecked": unchecked,
         "list_element_count": total.list_elements + values - total.list_values,
         "list_element_distinct_count": distinct,
         "list_element_distinct_exact": exact,

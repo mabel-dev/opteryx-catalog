@@ -271,11 +271,12 @@ def _merge_file_profile(acc: dict, profiles, cidx: int, file_rows: int, null_cou
 
     Profiles are counts, so merging is a sum (`content_types.ProfileSum`). The
     same files are skipped as for lengths: empty, all-null for this column, or
-    from before the column existed. Any other file without a profile of the
-    current pattern-set version - written before profiles existed, by a writer
-    without tyran's pattern sets, or under another version - makes the
-    column's content type UNKNOWN: its values may be exactly the ones that
-    would change the answer.
+    from before the column existed. Any other file without a readable profile -
+    written before profiles existed, by a writer without tyran's pattern sets,
+    or under a version that is not read - makes the column's content type
+    UNKNOWN: its values may be exactly the ones that would change the answer.
+    A profile of an older readable version merges; the patterns it predates
+    stay unnamed (`content_types.classify`).
     """
     if file_rows <= 0:
         return
@@ -999,7 +1000,10 @@ def _fresh_entry_from_io(io, path: str, field_id_by_name: dict) -> dict:
 
 def _entry_lacks_statistics(entry: dict, wanted: list) -> bool:
     """Whether a manifest entry is missing a statistic today's builders write:
-    a content profile of the current pattern-set VERSION for a string column, or
+    a readable content profile for a string column (any version in
+    `content_types.PATTERN_COUNTS`: an older one lacks only the newer
+    patterns, and re-reading every file for those is what the prefix
+    versioning exists to avoid), or
     an exact sum for an integer column. `wanted` is ``[(field_id, schema
     position, "profile" | "sum"), ...]``. A column the file does not carry (by
     field id) and an empty file need nothing."""
@@ -1021,7 +1025,7 @@ def _entry_lacks_statistics(entry: dict, wanted: list) -> bool:
             continue
         if kind == "profile":
             profile = profiles[position] if position < len(profiles) else None
-            if not profile or int(profile[0]) != content_types.VERSION:
+            if not content_types.is_readable(profile):
                 return True
         elif (sums_hi[position] if position < len(sums_hi) else None) is None:
             return True
@@ -4363,8 +4367,7 @@ class SimpleDataset(Dataset):
 
             # What the column holds (catalog/content_types.py): a content
             # type, a list delimiter and the shares behind them. Absent when
-            # any file holding a value has no profile of the current
-            # pattern-set version.
+            # any file holding a value has no readable profile.
             if cname in length_columns and s["content_known"]:
                 res.update(content_types.classify(s["content"]))
 

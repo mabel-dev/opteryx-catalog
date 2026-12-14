@@ -91,8 +91,11 @@ def test_an_entry_missing_a_profile_or_a_sum_is_stale():
     assert _entry_lacks_statistics(_stale(entry), wanted)
     no_sum = dict(entry, sums_hi=[None, None])
     assert _entry_lacks_statistics(no_sum, [(1, 0, "sum")])
-    old_profile = dict(entry, content_profiles=[[], [content_types.VERSION - 1, 0, 0]])
-    assert _entry_lacks_statistics(old_profile, [(2, 1, "profile")])
+    unread = dict(entry, content_profiles=[[], [1, 0, 0, 0, 0]])
+    assert _entry_lacks_statistics(unread, [(2, 1, "profile")])
+    # An older readable version lacks only newer patterns: not re-read for them.
+    older = dict(entry, content_profiles=[[], [2, 0, 0, 0, 0, 0, 1]])
+    assert not _entry_lacks_statistics(older, [(2, 1, "profile")])
     # A column the file does not carry needs nothing; nor does an empty file.
     assert not _entry_lacks_statistics(dict(_stale(entry), field_ids=[1]), [(2, 1, "profile")])
     assert not _entry_lacks_statistics(dict(_stale(entry), record_count=0), wanted)
