@@ -319,6 +319,67 @@ def test_bounded_histogram_conserves_total_and_bounds_and_is_close():
     assert moved <= total * (HISTOGRAM_BINS / FINE_HISTOGRAM_BINS) / 2, (moved, total)
 
 
+def _contract_violations(values, hist, vmin, vmax, margin):
+    """The bins where `_redistribute_histograms`' CONTRACT fails for `values`."""
+    from fractions import Fraction
+
+    bins = len(hist)
+    span = vmax - vmin
+    bad = []
+    for b in range(bins):
+        low = vmin + Fraction(b * span, bins - 1) - margin
+        high = vmin + Fraction((b + 1) * span, bins - 1) + margin
+        if sum(1 for v in values if v >= low) < sum(hist[b:]) - (bins - b):
+            bad.append(("tail", b))
+        if sum(1 for v in values if v <= high) < sum(hist[: b + 1]) - (b + 1):
+            bad.append(("head", b))
+    return bad
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_bounded_histogram_error_bound_contract(seed):
+    """The CONTRACT on `_redistribute_histograms`: every row a bin counts lies
+    within one fine bin (span / (FINE_HISTOGRAM_BINS - 1)) plus a few ulps of it. Pruning uses it
+    as a proof, so it is checked against the true values, both tails, over row
+    groups built to sit on bin edges: wide and narrow, overlapping, single-valued,
+    with NULLs, negative, and near 2**62 where float targets lose precision."""
+    from fractions import Fraction
+    import random
+
+    rng = random.Random(seed)
+    base = rng.choice([0, -(10**6), 2**62 - 10**9])
+    width = rng.choice([97, 10**4, 10**9])
+    groups, values = [], []
+    for _ in range(rng.randint(1, 9)):
+        lo = base + rng.randint(0, width)
+        kind = rng.random()
+        if kind < 0.15:
+            group = [lo] * rng.randint(1, 50)
+        else:
+            hi = lo + rng.randint(1, width)
+            group = [rng.choice([lo, hi, rng.randint(lo, hi)]) for _ in range(rng.randint(2, 600))]
+        group[rng.randrange(len(group))] = None
+        groups.append(_morsel(group))
+        values.extend(v for v in group if v is not None)
+
+    for exact, margin_bins in ((False, 1), (True, 0)):
+        acc = ParquetManifestEntryAccumulator(exact_histograms=exact)
+        for g in groups:
+            acc.add(g)
+        entry = acc.finish("mem://f.parquet", 0).to_dict()
+        vmin, vmax = min(values), max(values)
+        if vmin == vmax:
+            continue
+        hist = entry["histogram_counts"][0]
+        assert len(hist) == HISTOGRAM_BINS and sum(hist) == len(values)
+        margin = margin_bins * (
+            Fraction(vmax - vmin, FINE_HISTOGRAM_BINS - 1)
+            + Fraction(max(abs(vmin), abs(vmax)), 2**50)
+            + 1
+        )
+        assert _contract_violations(values, hist, vmin, vmax, margin) == [], (exact, seed)
+
+
 def test_single_valued_and_all_null_groups_are_described():
     acc = ParquetManifestEntryAccumulator(exact_histograms=False)
     acc.add(_morsel([7, 7, 7]))

@@ -914,6 +914,24 @@ def _redistribute_histograms(groups: list, vmin: int, vmax: int) -> list:
     clamped - so a single-group file lands its mass where the exact kernel
     would. Counts are conserved exactly: the result sums to the total non-null
     count, integer rounding settled by largest remainder.
+
+    CONTRACT - query pruning PROVES with it (opteryx-core
+    docs/TOPN_KEY_BOUND_PREDICATE_DESIGN.md §4, architect ruling 2026-12-13), so
+    it is a correctness invariant, not a tolerance. With B = HISTOGRAM_BINS,
+    F = FINE_HISTOGRAM_BINS, span = vmax - vmin, edge(b) = vmin + b * span / (B - 1)
+    and m = span / (F - 1) + max(|vmin|, |vmax|) / 2**50 + 1 (one fine bin of the
+    widest possible group range, plus the placement's double rounding - a few ulps
+    of the values, which near 2**62 is wider than a fine bin), for every bin b of
+    the result:
+      values >= edge(b) - m        number at least  sum(result[b:]) - (B - b)
+      values <= edge(b + 1) + m    number at least  sum(result[:b + 1]) - (b + 1)
+    A unit of mass lands in bin b only from a fine bin overlapping bin b, whose
+    values lie within one fine-bin width of it; rounding adds under one row per
+    bin. The exact kernel meets it with m = 0. Pinned by
+    tests/test_data_file_writer.py::test_bounded_histogram_error_bound_contract;
+    the native writer that mirrors this function (opteryx-core
+    src/cpp/planner/file_stats.hpp redistribute) is pinned to the same contract by
+    opteryx-core tests/unit/models/test_histogram_error_bound_contract.py.
     """
     bins = HISTOGRAM_BINS
     span = vmax - vmin

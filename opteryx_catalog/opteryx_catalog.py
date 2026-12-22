@@ -3413,19 +3413,16 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 "a copy that stays inside one workspace is not egress and is never refused"
             )
 
-        # Read-modify-write, because Firestore cannot merge INTO a map value
-        # without rewriting it. Two sanctions racing can lose one; that loses an
-        # EXEMPTION, so the loser is refused rather than wrongly allowed, and
-        # re-running the statement fixes it. A silent permit would be the
-        # dangerous way for this to be wrong, and it is not the way it is wrong.
-        secured = dict(self._secure_objects())
-        secured[identifier] = {
+        # Only this entry: set(merge=True) combines it with the sanctions already
+        # stored. Writing back a map read earlier would restore any sanction
+        # withdrawn since that read.
+        record = {
             "destinations": destinations,
             "secured-by": author,
             "secured-at-ms": int(time.time() * 1000),
         }
         self._catalog_ref.document("$properties").set(
-            {SECURE_OBJECTS_PROPERTY: secured}, merge=True
+            {SECURE_OBJECTS_PROPERTY: {identifier: record}}, merge=True
         )
 
         emit_audit(
@@ -3442,15 +3439,18 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self, identifier: str, author: str | None = None, missing_ok: bool = False
     ) -> None:
         """Withdraw an object's sanction. The next copy it attempts is refused."""
-        secured = dict(self._secure_objects())
-        if identifier not in secured:
+        from google.cloud.firestore_v1.field_path import FieldPath
+
+        if identifier not in self._secure_objects():
             if missing_ok:
                 return
             raise KeyError(f"{identifier} is not marked SECURE in {self.workspace}")
 
-        del secured[identifier]
-        self._catalog_ref.document("$properties").set(
-            {SECURE_OBJECTS_PROPERTY: secured}, merge=True
+        # DELETE_FIELD, because set(merge=True) combines nested maps: writing the
+        # map back without the key leaves the key, and the sanction, in place.
+        # FieldPath escapes the dots in the identifier.
+        self._catalog_ref.document("$properties").update(
+            {FieldPath(SECURE_OBJECTS_PROPERTY, identifier).to_api_repr(): firestore.DELETE_FIELD}
         )
 
         emit_audit(

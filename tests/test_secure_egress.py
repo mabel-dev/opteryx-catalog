@@ -14,9 +14,14 @@ the party the lock protects against.
 
 from __future__ import annotations
 
+import copy
+
 import pytest
+from google.cloud import firestore
+from google.cloud.firestore_v1.field_path import FieldPath
 from test_materialized_views import _add_dataset
-from test_materialized_views import _catalog
+from test_materialized_views import _catalog as _plain_catalog
+from test_materialized_views import _DocRef
 from test_materialized_views import _register_mv
 
 from opteryx_catalog import OpteryxCatalog
@@ -24,6 +29,50 @@ from opteryx_catalog.exceptions import EgressRestricted
 from opteryx_catalog.opteryx_catalog import SECURE_OBJECTS_PROPERTY
 
 TASK = "ws.ops.billing_events_ingest"
+OTHER_TASK = "ws.ops.query_history_ingest"
+
+
+def _merge_maps(stored, data):
+    """`set(merge=True)` as Firestore does it: nested maps are combined, so a key
+    missing from `data` SURVIVES. Only an empty map replaces what is stored."""
+    for key, value in data.items():
+        if isinstance(value, dict) and value and isinstance(stored.get(key), dict):
+            _merge_maps(stored[key], value)
+        else:
+            stored[key] = copy.deepcopy(value)
+
+
+class _MergingDocRef(_DocRef):
+    """A document that writes nested maps the way Firestore does. The plain fake
+    replaces them whole, which hid a DROP SECURE that dropped nothing."""
+
+    def set(self, data, merge=False):
+        if not merge:
+            self._data = {}
+        _merge_maps(self._data, data)
+        self._exists = True
+
+    def update(self, data):
+        if not self._exists:
+            raise KeyError(f"no document to update: {self.id}")
+        for path, value in data.items():
+            # Keys are field PATHS: an unescaped dot descends a level.
+            *parents, leaf = FieldPath.from_api_repr(path).parts
+            target = self._data
+            for part in parents:
+                target = target.setdefault(part, {})
+            if value is firestore.DELETE_FIELD:
+                target.pop(leaf, None)
+            else:
+                target[leaf] = copy.deepcopy(value)
+
+
+def _catalog():
+    catalog = _plain_catalog()
+    for workspace in ("ws", "ichnos", "platform"):
+        properties = catalog.firestore_client.collection(workspace)._docs
+        properties["$properties"] = _MergingDocRef("$properties")
+    return catalog
 
 
 def _handle_on(catalog, workspace):
@@ -92,6 +141,51 @@ def test_a_withdrawn_sanction_refuses_again():
 
     with pytest.raises(EgressRestricted):
         catalog.enforce_task_egress(TASK, ["platform.billing.events"])
+
+
+def test_withdrawing_one_sanction_removes_it_and_only_it():
+    """Another sanction has to remain: Firestore's merge kept the withdrawn key
+    whenever the map written back was not empty."""
+    catalog = _catalog()
+    properties = catalog._catalog_ref.document("$properties")
+    properties.set({"egress_protection": True, "billing-account-id": "acct"})
+    catalog.mark_secure(TASK, ["platform"], author="owner")
+    catalog.mark_secure(OTHER_TASK, ["platform"], author="owner")
+    expected = copy.deepcopy(properties.get().to_dict())
+    del expected[SECURE_OBJECTS_PROPERTY][TASK]
+
+    catalog.clear_secure(TASK, author="owner")
+
+    assert properties.get().to_dict() == expected
+    with pytest.raises(EgressRestricted):
+        catalog.enforce_task_egress(TASK, ["platform.billing.events"])
+    catalog.enforce_task_egress(OTHER_TASK, ["platform.billing.events"])
+
+
+def test_a_sanction_does_not_restore_one_withdrawn_while_it_was_being_written(monkeypatch):
+    """The withdrawal lands just before `mark_secure` writes. Writing back a map
+    read earlier would put the withdrawn sanction in force again."""
+    catalog = _catalog()
+    catalog.mark_secure(TASK, ["platform"], author="owner")
+    properties = catalog._catalog_ref.document("$properties")
+    write = properties.set
+
+    def set_after_a_withdrawal(data, merge=False):
+        _handle_on(catalog, "ws").clear_secure(TASK, author="owner")
+        write(data, merge=merge)
+
+    monkeypatch.setattr(properties, "set", set_after_a_withdrawal)
+    catalog.mark_secure(OTHER_TASK, ["platform"], author="owner")
+
+    assert set(catalog.list_secure()) == {OTHER_TASK}
+
+
+def test_sanctioning_again_replaces_the_destinations():
+    catalog = _catalog()
+    catalog.mark_secure(TASK, ["platform", "ichnos"], author="owner")
+    catalog.mark_secure(TASK, ["ichnos"], author="owner")
+
+    assert catalog.list_secure()[TASK]["destinations"] == ["ichnos"]
 
 
 def test_a_materialized_view_can_be_sanctioned_the_same_way():
