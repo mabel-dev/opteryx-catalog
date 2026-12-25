@@ -322,3 +322,34 @@ def test_rebinding_drops_the_observation():
     )
     write_catalog_binding(fs, "ws", kind="postgres", config={"host": "other"}, updated_by="bob")
     assert read_catalog_binding(fs, "ws").server_flavour is None
+
+
+# --- the workspace's `writes` property, read back beside the binding --------
+
+
+@pytest.mark.parametrize(
+    "stored, allowed",
+    [(True, True), (False, False), (None, False), ("true", False), ("ON", False), (1, False)],
+)
+def test_only_a_stored_true_allows_writes(stored, allowed):
+    fs = _FakeFirestore()
+    write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    fs.collection("lake").document("$properties").update({"writes": stored})
+    assert read_catalog_binding(fs, "lake").allow_writes is allowed
+
+
+def test_a_connected_catalog_is_read_only_by_default():
+    fs = _FakeFirestore()
+    write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    assert read_catalog_binding(fs, "lake").allow_writes is False
+
+
+def test_writing_a_binding_leaves_the_writes_property_alone():
+    fs = _FakeFirestore()
+    version = write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    properties = fs.collection("lake").document("$properties")
+    properties.update({"writes": True})
+    assert read_catalog_binding(fs, "lake").version == version
+    write_catalog_binding(fs, "lake", kind="iceberg", config={"uri": "x"}, updated_by="alice")
+    assert read_catalog_binding(fs, "lake").allow_writes is True
+    assert "writes" not in properties._data["catalog"]

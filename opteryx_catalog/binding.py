@@ -58,6 +58,12 @@ Block schema (kebab-case field names, matching `$properties` convention):
                                      # it, and nothing may resolve code from it.
                                      # Absent means "never connected".
 
+Beside the block, on the same document, is the workspace property `writes`
+(`ALTER WORKSPACE <name> SET writes TO ON|OFF`): whether Opteryx may write to a
+connected Iceberg catalog. It is read back here because whoever opens the catalog
+needs both and should not read the document twice, but it is not part of the
+binding: writing a binding leaves it alone and it does not move `version`.
+
 Writing a binding REPLACES the whole block, so the listing fields and the
 observed server identity do not survive it. That is the honest direction: a
 rebind can point the workspace at a different catalog entirely, and carrying
@@ -86,6 +92,9 @@ from opteryx_catalog.exceptions import InvalidCatalogBinding
 from opteryx_catalog.exceptions import WorkspaceNotFound
 
 PROPERTIES_DOC = "$properties"
+
+# Workspace `$properties` flag: whether Opteryx may write to the connected catalog.
+WRITES_PROPERTY = "writes"
 
 # Keys the engine injects (workspace) or strips (connector, prefix) itself; a
 # config carrying them would be silently fought over, so it is rejected loudly.
@@ -120,6 +129,8 @@ class CatalogBinding:
     # binding, and never something to resolve code from.
     server_flavour: str | None = None
     server_version: str | None = None
+    # The workspace's `writes` property, not part of the block (module docstring).
+    allow_writes: bool = False
 
 
 def _properties_ref(firestore_client, workspace: str):
@@ -185,7 +196,8 @@ def read_catalog_binding(firestore_client, workspace: str) -> CatalogBinding | N
     snapshot = _properties_ref(firestore_client, workspace).get()
     if not snapshot.exists:
         return None
-    block = (snapshot.to_dict() or {}).get("catalog")
+    document = snapshot.to_dict() or {}
+    block = document.get("catalog")
     if not block:
         return None
     auth = block.get("auth") or {}
@@ -204,6 +216,8 @@ def read_catalog_binding(firestore_client, workspace: str) -> CatalogBinding | N
         listing_count=block.get("listing-count"),
         server_flavour=block.get("server-flavour"),
         server_version=block.get("server-version"),
+        # Only a stored True allows writes; a value that is anything else does not.
+        allow_writes=document.get(WRITES_PROPERTY) is True,
     )
 
 
