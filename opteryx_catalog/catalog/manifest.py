@@ -1491,6 +1491,12 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         # catalog/deletes.py and docs/design/MOR_DELETES_DESIGN.md.
         "delete_file_path": "VARCHAR",
         "deleted_record_count": "INTEGER",
+        # Where in delete_file_path this data file's delete vector is: an
+        # Iceberg deletion vector is one blob of a Puffin file, at this offset
+        # and of this size. NULL - always, for this catalog's own sidecars -
+        # is the whole file.
+        "delete_content_offset": "INTEGER",
+        "delete_content_size": "INTEGER",
         # How many row groups the data file holds. NULL - including on every
         # manifest written before this column existed - is UNKNOWN, never zero.
         "row_group_count": "INTEGER",
@@ -1550,6 +1556,8 @@ def encode_parquet_manifest(entries: list[dict]) -> bytes:
         # delete_file_path is a nullable VARCHAR: None IS the "no deletes"
         # value, so setdefault only ensures the key exists for the writer.
         e.setdefault("delete_file_path", None)
+        e.setdefault("delete_content_offset", None)
+        e.setdefault("delete_content_size", None)
         # Unknown stays NULL (never 0): see the column above.
         e.setdefault("row_group_count", None)
 

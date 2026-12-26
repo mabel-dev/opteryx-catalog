@@ -129,9 +129,13 @@ class Dataset:
 
     def delete_vectors_for(self, entries: Iterable[Any]) -> dict[str, list[int]]:
         """``{data_file_path: sorted deleted row ordinals}`` for manifest rows the
-        caller already holds (each with file_path, delete_file_path and
-        deleted_record_count), without re-reading the manifest. Raises when a
-        referenced sidecar is unreadable or holds no vector for a file."""
+        caller already holds (each with file_path, delete_file_path,
+        deleted_record_count, and delete_content_offset / delete_content_size -
+        None for the whole delete file), without re-reading the manifest. Raises
+        when a referenced sidecar is unreadable or holds no vector for a file.
+
+        A file's ordinals may also be a memoryview of uint32, ascending, which the
+        engine takes whole rather than one Python int at a time."""
         raise NotImplementedError()
 
     @property
