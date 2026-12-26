@@ -10,6 +10,9 @@ Three properties, each guarding a cost that used to be silent:
 3. `exists()` on the fileio adapter is a HEAD, never a download.
 """
 
+import subprocess
+import sys
+
 from opteryx_catalog.iops import gcs
 from opteryx_catalog.iops.base import _ByteBudgetLRU
 
@@ -104,6 +107,21 @@ def test_adapter_exists_uses_head_not_a_download(monkeypatch):
     assert adapter.exists("gs://bucket/object") is True
     assert adapter._impl.head_calls == 1
     assert adapter._impl.input_calls == 0
+
+
+def test_the_gcs_client_loads_only_when_it_is_asked_for():
+    """google-auth is ~70 ms of start-up, and importing any `iops` module paid it."""
+    code = """
+import sys
+import opteryx_catalog.iops.base, opteryx_catalog.iops.fileio
+loaded = lambda: {"google.auth", "cryptography", "opteryx_catalog.iops.gcs"} & set(sys.modules)
+assert not loaded(), loaded()
+from opteryx_catalog.iops import GcsFileIO
+from opteryx_catalog.iops.gcs import GcsFileIO as direct
+assert GcsFileIO is direct
+"""
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert ran.returncode == 0, ran.stderr
 
 
 if __name__ == "__main__":  # pragma: no cover
