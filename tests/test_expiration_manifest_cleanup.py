@@ -12,9 +12,10 @@ from opteryx_catalog.catalog.expiration import SnapshotExpiration
 from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.catalog.orphan_quarantine import OrphanQuarantine
+from opteryx_catalog.iops.base import FileIO
 
 
-class _MemIOWithList:
+class _MemIOWithList(FileIO):
     def __init__(self, mapping: dict):
         self._mapping = mapping
 

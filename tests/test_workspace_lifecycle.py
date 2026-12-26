@@ -8,6 +8,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+from test_materialized_views import _Batch
 
 from opteryx_catalog.exceptions import CollectionLocked
 from opteryx_catalog.exceptions import CollectionNotFound
@@ -114,6 +115,9 @@ class _FirestoreClient:
 
     def collection(self, _name):
         return self._collection
+
+    def batch(self):
+        return _Batch()
 
 
 # --- __init__ construction-time gate (CAT-1) ---------------------------

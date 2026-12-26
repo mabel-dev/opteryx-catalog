@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(sys.path[0], ".."))
 
 from opteryx_catalog.catalog.expiration import SnapshotExpiration
 from opteryx_catalog.catalog.ownership import is_own_path
+from opteryx_catalog.iops.base import FileIO
 
 LOCATION = "gs://bucket/ws/coll/events"
 FOREIGN = "gs://bucket/samples/tpch_sf1/lineitem/part-00000.parquet"
@@ -74,7 +75,7 @@ def test_an_empty_path_is_never_owned():
 # --------------------------------------------------------------------------
 
 
-class _RecordingIO:
+class _RecordingIO(FileIO):
     """Records what was actually handed to storage."""
 
     def __init__(self):
@@ -89,7 +90,7 @@ def test_expiration_deletes_a_file_the_dataset_owns():
     expirer = SnapshotExpiration(catalog=None)
     own = f"{LOCATION}/data/part-00000.parquet"
 
-    assert expirer._delete_file(io, own, LOCATION) is True
+    assert expirer._delete_files(io, {own}, LOCATION) == [own]
     assert io.deleted == [own]
 
 
@@ -101,26 +102,41 @@ def test_expiration_does_not_delete_a_borrowed_file():
     io = _RecordingIO()
     expirer = SnapshotExpiration(catalog=None)
 
-    assert expirer._delete_file(io, FOREIGN, LOCATION) is False
+    assert expirer._delete_files(io, {FOREIGN}, LOCATION) == []
     assert io.deleted == [], "expiration deleted another dataset's data file"
+
+
+def test_a_file_that_fails_to_delete_is_logged_and_not_reported_as_deleted(caplog):
+    class _RefusingIO(_RecordingIO):
+        def delete(self, path):
+            if path == stuck:
+                raise OSError("status 503")
+            super().delete(path)
+
+    io = _RefusingIO()
+    expirer = SnapshotExpiration(catalog=None)
+    stuck = f"{LOCATION}/data/part-00000.parquet"
+    own = f"{LOCATION}/data/part-00001.parquet"
+
+    assert expirer._delete_files(io, {stuck, own}, LOCATION) == [own]
+    assert io.deleted == [own], "one failure stopped the rest"
+    assert f"Failed to delete orphaned file {stuck}: status 503" in caplog.text
 
 
 def test_a_dataset_with_no_location_deletes_nothing_absolute():
     io = _RecordingIO()
     expirer = SnapshotExpiration(catalog=None)
 
-    assert expirer._delete_file(io, FOREIGN, None) is False
+    assert expirer._delete_files(io, {FOREIGN}, None) == []
     assert io.deleted == []
 
 
 def test_the_refusal_is_not_an_error_and_reports_as_not_deleted():
-    # False, not a raise: the caller loops over orphan candidates and a raise
-    # would stop it reclaiming the files it legitimately owns in the same pass.
+    # Left out, not a raise: a raise would stop the pass reclaiming the files
+    # the dataset legitimately owns.
     io = _RecordingIO()
     expirer = SnapshotExpiration(catalog=None)
     own = f"{LOCATION}/data/part-00001.parquet"
 
-    results = [expirer._delete_file(io, p, LOCATION) for p in (FOREIGN, own, FOREIGN)]
-
-    assert results == [False, True, False]
+    assert expirer._delete_files(io, {FOREIGN, own}, LOCATION) == [own]
     assert io.deleted == [own], "one refusal stopped the pass reclaiming its own files"

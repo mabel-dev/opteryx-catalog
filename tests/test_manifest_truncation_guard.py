@@ -23,6 +23,7 @@ from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.exceptions import ManifestProtectionError
 from opteryx_catalog.exceptions import ManifestReadError
+from opteryx_catalog.iops.base import FileIO
 
 
 def _build_manifest_bytes(file_path="f1.parquet", record_count=10, file_size=100):
@@ -52,7 +53,7 @@ def _build_manifest_bytes(file_path="f1.parquet", record_count=10, file_size=100
     return write_parquet(m)
 
 
-class _MemIO:
+class _MemIO(FileIO):
     """In-memory FileIO. `ages` drives the orphan age gate."""
 
     def __init__(self, mapping: dict, ages: dict | None = None):

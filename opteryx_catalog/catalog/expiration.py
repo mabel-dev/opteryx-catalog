@@ -574,29 +574,11 @@ class SnapshotExpiration:
 
                     # Execute mode: perform deletion of eligible manifests and
                     # full-reconciliation orphaned data files, return a summary.
-                    deleted = []
                     io = self.catalog.io or dataset.io
-                    for m in manifests_to_delete:
-                        try:
-                            res = self._delete_file(io, m, dataset.metadata.location)
-                            if res:
-                                deleted.append(m)
-                        except Exception as exc:  # noqa: BLE001 - GCS client boundary
-                            # Continue deleting what we can, but don't fail the whole op. An
-                            # undeleted manifest is an orphan the next run re-proposes, so this
-                            # is recoverable - but it is not nothing, and it now says so.
-                            logger.error("Failed to delete orphaned manifest %s: %s", m, exc)
-                            # Continue deleting what we can, but don't fail the whole op
-
-                    deleted_data_files = []
-                    bytes_reclaimed = 0
-                    for f in full_orphans:
-                        try:
-                            if self._delete_file(io, f, dataset.metadata.location):
-                                deleted_data_files.append(f)
-                                bytes_reclaimed += candidate_sizes.get(f, 0)
-                        except Exception as e:  # noqa: BLE001 - GCS/Firestore client boundary
-                            logger.error("Failed to delete orphaned data file %s: %s", f, e)
+                    location = dataset.metadata.location
+                    deleted = self._delete_files(io, manifests_to_delete, location)
+                    deleted_data_files = self._delete_files(io, full_orphans, location)
+                    bytes_reclaimed = sum(candidate_sizes.get(f, 0) for f in deleted_data_files)
 
                     return {
                         "identifier": identifier,
@@ -733,17 +715,11 @@ class SnapshotExpiration:
                     summary.update(quarantine_fields)
 
                     if manifests_to_delete:
-                        deleted = []
-                        io = self.catalog.io or dataset.io
-                        for m in manifests_to_delete:
-                            try:
-                                if self._delete_file(io, m, dataset.metadata.location):
-                                    deleted.append(m)
-                            except Exception as exc:  # noqa: BLE001 - GCS client boundary, see above
-                                # Continue deleting what we can
-                                logger.error("Failed to delete orphaned manifest %s: %s", m, exc)
-                                # Continue deleting what we can
-
+                        deleted = self._delete_files(
+                            self.catalog.io or dataset.io,
+                            manifests_to_delete,
+                            dataset.metadata.location,
+                        )
                         summary["deleted_manifests"] = deleted
                         summary["orphaned_manifests_count"] = len(deleted)
                         summary["manifests_to_delete"] = sorted(manifests_to_delete)
@@ -1066,27 +1042,19 @@ class SnapshotExpiration:
         # Step 3b: Tidy up orphaned manifest files (storage files not referenced
         # by any snapshot). Candidates and the quarantine verdict were both
         # established before step 2 ran; this only performs the deletions.
-        for m in sorted(orphaned_manifests):
-            try:
-                if self._delete_file(self.catalog.io or dataset.io, m, dataset.metadata.location):
-                    summary["deleted_manifests"].append(m)
-                    logger.info("Deleted orphaned manifest %s", m)
-            except Exception as e:  # noqa: BLE001 - GCS/Firestore client boundary
-                logger.error("Failed to delete orphaned manifest %s: %s", m, e)
+        io = self.catalog.io or dataset.io
+        summary["deleted_manifests"] = self._delete_files(
+            io, orphaned_manifests, dataset.metadata.location
+        )
 
         # Step 4: Delete orphaned data files (if detection was performed)
         if not skip_orphan_detection:
-            for file_path in orphaned_files:
-                try:
-                    io = self.catalog.io or dataset.io
-                    if self._delete_file(io, file_path, dataset.metadata.location):
-                        summary["deleted_files"].append(file_path)
-                        summary["bytes_reclaimed"] += orphaned_file_sizes.get(file_path, 0)
-                        logger.info("Deleted orphaned file %s", file_path)
-                    else:
-                        logger.warning("Failed to delete orphaned file %s", file_path)
-                except (ValueError, OSError) as e:
-                    logger.error("Failed to delete orphaned file %s: %s", file_path, e)
+            summary["deleted_files"] = self._delete_files(
+                io, orphaned_files, dataset.metadata.location
+            )
+            summary["bytes_reclaimed"] = sum(
+                orphaned_file_sizes.get(f, 0) for f in summary["deleted_files"]
+            )
         else:
             logger.info(
                 "Orphaned file deletion skipped for %s. "
@@ -1372,47 +1340,54 @@ class SnapshotExpiration:
         )
         return to_delete & data_candidates, to_delete & manifest_candidates, fields
 
-    def _delete_file(self, io, file_path: str, location: str | None) -> bool:
+    def _delete_files(self, io, file_paths: set[str], location: str | None) -> list[str]:
         """
-        Delete a file from storage, if this dataset is the one that owns it.
+        Delete the files this dataset owns, and return the ones that went.
 
         `location` is the dataset's own storage prefix and is REQUIRED - not
         defaulted - so that a new call site has to answer the question rather
         than inherit a permissive answer by omission. See `_is_own_path` for
         what it decides and why this is the layer that decides it.
 
+        A file that could not be deleted is logged and left out of the result.
+        It is still an orphan, so a later run proposes it again.
+
         Args:
             io: FileIO instance
-            file_path: Path to file to delete
+            file_paths: Paths of the files to delete
             location: the dataset's own storage prefix (`metadata.location`)
 
         Returns:
-            True if successful, False otherwise
+            The paths deleted, sorted
         """
-        if not _is_own_path(location, file_path):
-            # Not a failure: the caller correctly identified a file no
-            # retained snapshot references, and dropping it from the manifest
-            # was the whole of the delete. The bytes belong to another dataset,
-            # whose own sweep will reclaim them when ITS manifests stop naming
-            # them. Debug, not warning - on a fork this is the normal case and
-            # happens for every borrowed file.
-            logger.debug(
-                "Not deleting %s: outside this dataset's own location %s", file_path, location
-            )
-            return False
-        try:
-            # Attempt to delete via FileIO
-            # Note: Not all FileIO implementations support delete
-            if hasattr(io, "delete"):
-                io.delete(file_path)
-                return True
+        own = []
+        for file_path in sorted(file_paths):
+            if _is_own_path(location, file_path):
+                own.append(file_path)
             else:
-                # Log that delete not supported
-                logger.warning("FileIO does not support delete: %s", file_path)
-                return False
-        except (AttributeError, ValueError, OSError) as e:
-            logger.error("Error deleting file %s: %s", file_path, e)
-            return False
+                # Not a failure: the caller correctly identified a file no
+                # retained snapshot references, and dropping it from the manifest
+                # was the whole of the delete. The bytes belong to another dataset,
+                # whose own sweep will reclaim them when ITS manifests stop naming
+                # them. Debug, not warning - on a fork this is the normal case and
+                # happens for every borrowed file.
+                logger.debug(
+                    "Not deleting %s: outside this dataset's own location %s", file_path, location
+                )
+        if not own:
+            return []
+
+        failures = io.delete_many(own)
+        deleted = []
+        for file_path in own:
+            if file_path in failures:
+                logger.error(
+                    "Failed to delete orphaned file %s: %s", file_path, failures[file_path]
+                )
+            else:
+                logger.info("Deleted orphaned file %s", file_path)
+                deleted.append(file_path)
+        return deleted
 
 
 def identify_expiring_datasets(catalog) -> dict[str, list[str]]:

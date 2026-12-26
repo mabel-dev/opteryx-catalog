@@ -29,6 +29,7 @@ from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Fork
 from opteryx_catalog.catalog.metadata import ForkSource
 from opteryx_catalog.catalog.metadata import ForkTarget
+from opteryx_catalog.iops.base import FileIO
 from opteryx_catalog.opteryx_catalog import _borrowed_paths
 
 UPSTREAM = "samples.tpch_sf1.lineitem"
@@ -282,15 +283,14 @@ def test_the_forks_expiration_will_not_delete_the_upstreams_files():
 
     deleted = []
 
-    class _IO:
+    class _IO(FileIO):
         def delete(self, path):
             deleted.append(path)
 
     expirer = SnapshotExpiration(catalog=None)
     own = _stage(storage, FORK_LOCATION, "own-00000.parquet", [9])
 
-    assert expirer._delete_file(_IO(), borrowed, FORK_LOCATION) is False
-    assert expirer._delete_file(_IO(), own, FORK_LOCATION) is True
+    assert expirer._delete_files(_IO(), {borrowed, own}, FORK_LOCATION) == [own]
     assert borrowed not in deleted
 
 

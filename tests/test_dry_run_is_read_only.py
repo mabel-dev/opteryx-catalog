@@ -31,6 +31,7 @@ from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.catalog.orphan_quarantine import MAINTENANCE_SUBCOLLECTION
 from opteryx_catalog.catalog.orphan_quarantine import QUARANTINE_DOC
 from opteryx_catalog.catalog.orphan_quarantine import OrphanQuarantine
+from opteryx_catalog.iops.base import FileIO
 
 DAY_MS = 24 * 60 * 60 * 1000
 LOCATION = "mem://github/events"
@@ -69,7 +70,7 @@ def _build_manifest_bytes(file_path):
     return write_parquet(m)
 
 
-class _StrictIO:
+class _StrictIO(FileIO):
     """FileIO that records every mutation attempt, then refuses it.
 
     Recording matters more than raising: the code under test catches broadly in

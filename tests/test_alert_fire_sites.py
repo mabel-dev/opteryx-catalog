@@ -21,6 +21,7 @@ from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.exceptions import ManifestProtectionError
 from opteryx_catalog.exceptions import QuarantineUnavailable
+from opteryx_catalog.iops.base import FileIO
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def sink():
     alerts.reset()
 
 
-class _DeletingIO:
+class _DeletingIO(FileIO):
     """Records deletes so a test can prove an aborted pass cleaned up."""
 
     def __init__(self):

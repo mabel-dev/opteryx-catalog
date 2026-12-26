@@ -152,6 +152,10 @@ HOUSE_WORKSPACES = frozenset({PUBLIC_WORKSPACE})
 PUBLIC_MAINTENANCE_IDENTITY = "xb500"
 
 
+# Documents deleted per request when a subcollection is emptied.
+DELETE_BATCH_SIZE = 500
+
+
 def _assert_can_own(principal: str | None, what: str, *, workspace: str | None = None) -> None:
     """Refuse a platform identity as an unattended-run owner.
 
@@ -1424,15 +1428,22 @@ class OpteryxCatalog(SecretsMixin, Metastore):
     def _task_doc_ref(self, collection: str, task_name: str):
         return self._tasks_collection(collection).document(task_name)
 
-    @staticmethod
-    def _delete_subcollection(coll_ref) -> None:
+    def _delete_subcollection(self, coll_ref) -> None:
         """Delete every document in a subcollection.
 
         Firestore does not cascade: deleting a document leaves its subcollections
         addressable but unreachable, so each one must be emptied explicitly.
+
+        Listed in full before anything is deleted: a Firestore stream expires after
+        300 s, and deleting one at a time inside it outlived that on a view with
+        thousands of snapshots, leaving the drop half done (2026-12-26).
         """
-        for doc in coll_ref.stream():
-            coll_ref.document(doc.id).delete()
+        references = [coll_ref.document(doc.id) for doc in coll_ref.stream()]
+        for start in range(0, len(references), DELETE_BATCH_SIZE):
+            batch = self.firestore_client.batch()
+            for reference in references[start : start + DELETE_BATCH_SIZE]:
+                batch.delete(reference)
+            batch.commit()
 
     def _name_location(self, identifier: str) -> str:
         """`gs://<bucket>/<workspace>/<collection>/<name>`: where a new dataset

@@ -8,6 +8,7 @@ from opteryx_catalog.exceptions import StorageReadError
 
 from .base import FETCH_404
 from .base import NOT_FETCHED
+from .base import FileIO as _BaseFileIO
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,8 @@ class FileIO:
 
     # alias commonly used by other FileIO implementations
     ls = list_files
+
+    delete_many = _BaseFileIO.delete_many
 
 
 class _GcsAdapterOutputFile(OutputFile):
@@ -143,6 +146,9 @@ class GcsFileIO(FileIO):
 
     def delete(self, location: str) -> None:
         return self._impl.delete(location)
+
+    def delete_many(self, locations: list[str]) -> dict[str, str]:
+        return self._impl.delete_many(locations)
 
     def exists(self, location: str) -> bool:
         # Delegate to the impl's own exists() - a HEAD request. The previous

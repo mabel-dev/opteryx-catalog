@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 
 import pytest
+from test_materialized_views import _Batch
 
 from opteryx_catalog.exceptions import ConstraintNotFound
 from opteryx_catalog.exceptions import DatasetNotFound
@@ -123,6 +124,9 @@ class _FirestoreClient:
         if name not in self._collections:
             self._collections[name] = _Collection(name, self._registry)
         return self._collections[name]
+
+    def batch(self):
+        return _Batch()
 
     def collection_group(self, name):
         docs = []

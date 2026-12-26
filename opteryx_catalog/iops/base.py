@@ -54,6 +54,20 @@ class FileIO:
     def new_output(self, location: str) -> OutputFile:
         return OutputFile(location)
 
+    def delete_many(self, locations: list[str]) -> dict[str, str]:
+        """Delete every location, returning `{location: reason}` for each one that failed.
+
+        Reports rather than raises, so one failure does not stop the rest. A
+        location that is already gone is a success, as it is for `delete`.
+        """
+        failures: dict[str, str] = {}
+        for location in locations:
+            try:
+                self.delete(location)
+            except (AttributeError, ValueError, OSError) as exc:
+                failures[location] = str(exc)
+        return failures
+
 
 # We keep a local cache of recently read files. Two limits, both enforced:
 #

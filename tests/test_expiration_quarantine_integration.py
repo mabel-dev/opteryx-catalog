@@ -15,6 +15,7 @@ from opteryx_catalog.catalog.expiration import SnapshotExpiration
 from opteryx_catalog.catalog.metadata import DatasetMetadata
 from opteryx_catalog.catalog.metadata import Snapshot
 from opteryx_catalog.catalog.orphan_quarantine import OrphanQuarantine
+from opteryx_catalog.iops.base import FileIO
 
 DAY_MS = 24 * 60 * 60 * 1000
 LOCATION = "mem://github/events"
@@ -49,7 +50,7 @@ def _build_manifest_bytes(file_path):
     return write_parquet(m)
 
 
-class _MemIO:
+class _MemIO(FileIO):
     def __init__(self, mapping, ages):
         self._mapping = mapping
         self._ages = ages

@@ -14,6 +14,7 @@ user a property of the storage rather than a rule something has to remember.
 from __future__ import annotations
 
 import pytest
+from test_materialized_views import _Batch
 
 from opteryx_catalog.exceptions import ListenerAlreadyExists
 from opteryx_catalog.exceptions import ListenerNotFound
@@ -117,6 +118,9 @@ class _ClientWithGroups:
         if name not in self._collections:
             self._collections[name] = _Collection()
         return self._collections[name]
+
+    def batch(self):
+        return _Batch()
 
     def collection_group(self, name):
         docs = []

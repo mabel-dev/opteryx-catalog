@@ -14,6 +14,8 @@ import urllib.parse
 from collections.abc import Callable
 
 import requests
+from google.api_core.exceptions import GoogleAPICallError
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 from requests.adapters import HTTPAdapter
 
@@ -34,6 +36,9 @@ RETRYABLE_STATUSES: frozenset = frozenset({408, 429, 500, 502, 503, 504})
 MAX_ATTEMPTS: int = 4
 BACKOFF_BASE_SECONDS: float = 0.25
 MAX_BACKOFF_SECONDS: float = 8.0
+
+# The most calls GCS accepts in one batch request.
+DELETE_BATCH_SIZE: int = 100
 
 logger = logging.getLogger(__name__)
 
@@ -628,6 +633,29 @@ class GcsFileIO(FileIO):
 
         if response.status_code not in (204, 404):
             raise OSError(f"Failed to delete '{location}' - status {response.status_code}")
+
+    def delete_many(self, locations: list[str]) -> dict[str, str]:
+        from opteryx_catalog.clients import shared_storage_client
+
+        client = shared_storage_client()
+        failures: dict[str, str] = {}
+        for start in range(0, len(locations), DELETE_BATCH_SIZE):
+            chunk = locations[start : start + DELETE_BATCH_SIZE]
+            try:
+                with client.batch(raise_exception=False) as batch:
+                    for location in chunk:
+                        self._read_cache.pop(location, None)
+                        bucket, name = location.removeprefix("gs://").split("/", 1)
+                        client.bucket(bucket).blob(name).delete()
+            except (GoogleAPICallError, GoogleAuthError, ValueError, OSError) as exc:
+                # No per-file answers came back, so none of them can be claimed.
+                failures.update(dict.fromkeys(chunk, str(exc)))
+                continue
+            # The library's only record of per-call statuses is this attribute.
+            for location, response in zip(chunk, batch._responses, strict=True):
+                if response.status_code not in (200, 204, 404):
+                    failures[location] = f"status {response.status_code}"
+        return failures
 
     def exists(self, location: str) -> bool:
         path = location

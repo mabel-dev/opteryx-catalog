@@ -18,6 +18,7 @@ from opteryx_catalog.exceptions import DatasetNotFound
 from opteryx_catalog.exceptions import EgressRestricted
 from opteryx_catalog.exceptions import MaterializedViewError
 from opteryx_catalog.exceptions import TriggerNotFound
+from opteryx_catalog.opteryx_catalog import DELETE_BATCH_SIZE
 from opteryx_catalog.opteryx_catalog import MATERIALIZED_VIEW_TYPE
 from opteryx_catalog.opteryx_catalog import TRIGGERS_SUBCOLLECTION
 from opteryx_catalog.opteryx_catalog import OpteryxCatalog
@@ -155,9 +156,15 @@ class _Batch:
     def update(self, ref, data):
         self.writes.append((ref, data))
 
+    def delete(self, ref):
+        self.writes.append((ref, None))
+
     def commit(self):
         for ref, data in self.writes:
-            ref.update(data)
+            if data is None:
+                ref.delete()
+            else:
+                ref.update(data)
         self.committed = True
         return []
 
@@ -1051,6 +1058,28 @@ def test_drop_dataset_deletes_trigger_and_statement_subcollections():
 
     assert not src_ref.collection(TRIGGERS_SUBCOLLECTION).document("t1").get().exists
     assert not src_ref.collection("statement").document("s1").get().exists
+
+
+def test_a_long_history_is_deleted_in_batches_after_the_listing_ends():
+    """A Firestore stream expires after 300 s. Deleting inside it outlived that on a
+    view with thousands of snapshots and left the drop half done (2026-12-26)."""
+    catalog = _catalog()
+    snapshots = _Collection()
+    for number in range(DELETE_BATCH_SIZE * 2 + 1):
+        snapshots.document(str(number)).set({"snapshot-id": number})
+    listed = snapshots.stream()
+
+    def stream():
+        for doc in listed:
+            assert not catalog.firestore_client.batches, "deleting while still listing"
+            yield doc
+
+    snapshots.stream = stream
+    catalog._delete_subcollection(snapshots)
+
+    sizes = [len(batch.writes) for batch in catalog.firestore_client.batches]
+    assert sizes == [DELETE_BATCH_SIZE, DELETE_BATCH_SIZE, 1]
+    assert not any(ref.get().exists for ref in snapshots._docs.values())
 
 
 def test_drop_dataset_refuses_a_source_a_view_reads():
