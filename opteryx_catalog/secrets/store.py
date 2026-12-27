@@ -71,9 +71,7 @@ def set_kek_namer(namer) -> None:
 def kek_for_account(account_id: str) -> str:
     """The KEK for a billing account: `{key ring}/cryptoKeys/ba-{account_id}`.
 
-    The key must already exist. Lazy creation on an account's first secret
-    (SEC-2) is deliberately not done here: creating KMS keys is an IAM-bearing
-    act against production and is provisioned separately.
+    Names it only. `create_secret` creates it on the account's first secret.
     """
     if _kek_namer is not None:
         return _kek_namer(account_id)
@@ -160,6 +158,18 @@ class SecretsMixin:
         # Bound into the AEAD so a sealed record only opens at its own address.
         return f"{self.workspace}/{SECRETS_DOCUMENT}/{name}/{secret_type}"
 
+    def _seal(self, payload: str, context: str) -> dict:
+        """Seal under the billing account's KEK, creating the KEK on the account's first secret."""
+        from google.api_core.exceptions import NotFound
+
+        kek = self._secrets_kek()
+        try:
+            return kms.seal(payload, kek, context=context)
+        except NotFound:
+            kms.create_key(kek)
+            logger.info("created secrets key %s", kek)
+            return kms.seal(payload, kek, context=context)
+
     def _secrets_kek(self) -> str:
         properties = self._catalog_ref.document("$properties").get()
         data = (properties.to_dict() or {}) if properties.exists else {}
@@ -202,10 +212,9 @@ class SecretsMixin:
             if existing.exists:
                 return {**_public_fields(name, existing.to_dict() or {}), "created": False}
 
-        sealed = kms.seal(
+        sealed = self._seal(
             json.dumps(validated.payload, separators=(",", ":")),
-            self._secrets_kek(),
-            context=self._secret_context(name, validated.secret_type),
+            self._secret_context(name, validated.secret_type),
         )
         now_ms = _now_ms()
         record: dict[str, Any] = {

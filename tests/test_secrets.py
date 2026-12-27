@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +24,8 @@ from opteryx_catalog.secrets import set_kek_namer
 from opteryx_catalog.secrets import validate_secret
 from opteryx_catalog.secrets.types import normalise_scope
 from opteryx_catalog.security import kms as kms_module
+
+_REAL_WRAP = kms_module._wrap_dek_versioned  # the fixture stubs it
 
 CANARY = "CANARY-6f1d2c"
 # Fides (the CI secrets scanner) flags a literal PEM header and any AKIA/ASIA
@@ -250,6 +253,67 @@ def test_or_replace_with_if_not_exists_is_a_contradiction():
 def test_a_workspace_without_a_billing_account_has_no_key():
     with pytest.raises(SecretKeyUnavailable):
         _gcs(_catalog(account=None))
+
+
+class _FakeKms:
+    """Cloud KMS as far as a first secret sees it: encrypt 404s until the key exists."""
+
+    def __init__(self, lose_race=False):
+        self.keys = set()
+        self.created = []
+        self.lose_race = lose_race
+
+    def encrypt(self, request):
+        from google.api_core.exceptions import NotFound
+
+        if request["name"] not in self.keys:
+            raise NotFound("CryptoKey not found")
+        return SimpleNamespace(
+            ciphertext=request["plaintext"][::-1], name=request["name"] + "/cryptoKeyVersions/1"
+        )
+
+    def create_crypto_key(self, request):
+        from google.api_core.exceptions import AlreadyExists as KeyExists
+        from google.cloud.kms import CreateCryptoKeyRequest
+
+        self.created.append(CreateCryptoKeyRequest(request))  # refuses a malformed request
+        self.keys.add(f"{request['parent']}/cryptoKeys/{request['crypto_key_id']}")
+        if self.lose_race:
+            raise KeyExists("exists")
+
+
+@pytest.mark.parametrize("lose_race", [False, True])
+def test_the_first_secret_on_an_account_creates_its_key_once(monkeypatch, lose_race):
+    pytest.importorskip("google.cloud.kms")
+    client = _FakeKms(lose_race)
+    monkeypatch.setattr(kms_module, "_kms_client", client)
+    monkeypatch.setattr(kms_module, "_wrap_dek_versioned", _REAL_WRAP)
+    catalog = _catalog()
+    _gcs(catalog)
+    _gcs(catalog, replace=True)
+
+    (request,) = client.created
+    assert request.parent == "projects/p/locations/l/keyRings/customer-secrets"
+    assert request.crypto_key_id == "ba-acct_1"
+    assert request.crypto_key.purpose.name == "ENCRYPT_DECRYPT"
+    assert request.crypto_key.rotation_period.days == 90
+
+
+def test_a_refused_key_creation_stores_nothing(monkeypatch):
+    from google.api_core.exceptions import PermissionDenied
+
+    client = _FakeKms()
+
+    def _refuse(request):
+        raise PermissionDenied("no cryptoKeys.create")
+
+    client.create_crypto_key = _refuse
+    monkeypatch.setattr(kms_module, "_kms_client", client)
+    monkeypatch.setattr(kms_module, "_wrap_dek_versioned", _REAL_WRAP)
+    catalog = _catalog()
+    with pytest.raises(PermissionDenied):
+        _gcs(catalog)
+    assert ("analytics", "$secrets", "items", "billing_reader") not in catalog._store
 
 
 def test_no_key_ring_configured_is_refused(monkeypatch):

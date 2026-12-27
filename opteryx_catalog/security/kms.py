@@ -30,6 +30,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 
 _KMS_HELP = (
     "opteryx-catalog needs `google-cloud-kms` and `cryptography` to encrypt or "
@@ -38,6 +41,8 @@ _KMS_HELP = (
 )
 
 _ENVELOPE_VERSION = 1
+
+_ROTATION_PERIOD = timedelta(days=90)
 
 # Module-level singleton, matching the client-caching shape used elsewhere in
 # this codebase. None until first use; tests may inject a fake.
@@ -71,6 +76,30 @@ def _get_kms_client():
             raise ImportError(f"{_KMS_HELP}\n\nImport failed with: {err!r}") from err
         _kms_client = kms.KeyManagementServiceClient()
     return _kms_client
+
+
+def create_key(kms_key: str) -> None:
+    """Create the CryptoKey `kms_key` names, rotating every 90 days, in its existing key ring.
+
+    A key that already exists is left alone: two first secrets can race here.
+    """
+    from google.api_core.exceptions import AlreadyExists
+
+    key_ring, _, key_id = kms_key.partition("/cryptoKeys/")
+    try:
+        _get_kms_client().create_crypto_key(
+            request={
+                "parent": key_ring,
+                "crypto_key_id": key_id,
+                "crypto_key": {
+                    "purpose": "ENCRYPT_DECRYPT",
+                    "rotation_period": _ROTATION_PERIOD,
+                    "next_rotation_time": datetime.now(UTC) + _ROTATION_PERIOD,
+                },
+            }
+        )
+    except AlreadyExists:
+        pass
 
 
 def _wrap_dek(dek: bytes, kms_key: str) -> bytes:
