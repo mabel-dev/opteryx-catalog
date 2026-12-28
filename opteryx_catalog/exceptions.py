@@ -322,16 +322,14 @@ class WorkspaceStorageReclaimFailed(Alertable, CatalogError):
     """`drop_workspace` could not confirm every dropped dataset's storage
     was actually reclaimed.
 
-    Raised instead of silently deleting the workspace's `$properties` doc
-    anyway: once that doc is gone, nothing can construct a normal handle on
-    this workspace again to retry a leftover location, so a file that
-    failed to delete here would be orphaned with no path back to it short
-    of a manual, out-of-band fix. The message names every location that
-    did not fully reclaim.
+    Raised instead of reporting a clean drop. The dataset documents that
+    recorded the locations are already gone, so the files left behind wait for
+    the orphan sweep: re-running `drop_workspace` does NOT retry them. The
+    workspace's `$properties` document is kept, and a re-run finishes removing
+    the workspace. The message names every location that did not fully reclaim,
+    and is the only place they are named together.
 
-    Alertable because this means storage is now permanently unreachable
-    through the normal lifecycle, not that anything was left "still there"
-    in a way a caller can retry on their own.
+    Alertable because the caller cannot reclaim that storage by retrying.
     """
 
     alert_severity = AlertSeverity.ERROR

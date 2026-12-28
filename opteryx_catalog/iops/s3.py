@@ -302,22 +302,28 @@ class S3FileIO(FileIO):
         than raising, so callers (deep-clean/expiration) that treat an empty
         listing as ambiguous (never as "nothing is orphaned") continue safely.
         """
+        if not prefix or not prefix.startswith("s3://"):
+            return []
         try:
-            if not prefix or not prefix.startswith("s3://"):
-                return []
-            bucket, key_prefix = _split_bucket_prefix(prefix)
-            paginator = self._client.get_paginator("list_objects_v2")
-            results = []
-            for page in paginator.paginate(Bucket=bucket, Prefix=key_prefix):
-                for obj in page.get("Contents", []):
-                    results.append(f"s3://{bucket}/{obj['Key']}")
-            return results
+            return self.list_files_or_raise(prefix)
         except Exception:
             logger.warning("Listing %s failed; reporting no files", prefix, exc_info=True)
             return []
 
     # alias
     ls = list_files
+
+    def list_files_or_raise(self, prefix: str) -> list:
+        """`list_files` for a caller that must tell "no files" from "could not look"."""
+        if not prefix or not prefix.startswith("s3://"):
+            raise ValueError(f"Not an s3:// prefix: {prefix!r}")
+        bucket, key_prefix = _split_bucket_prefix(prefix)
+        paginator = self._client.get_paginator("list_objects_v2")
+        results = []
+        for page in paginator.paginate(Bucket=bucket, Prefix=key_prefix):
+            for obj in page.get("Contents", []):
+                results.append(f"s3://{bucket}/{obj['Key']}")
+        return results
 
     def list_files_with_stats(self, prefix: str) -> dict:
         """List files under a prefix with each object's age in ms and size.

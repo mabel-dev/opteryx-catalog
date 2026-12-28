@@ -761,18 +761,10 @@ class GcsFileIO(FileIO):
         regardless of which FileIO implementation is attached to the catalog.
         Returns a list of fully-qualified `gs://` object URIs.
         """
+        if not prefix or not prefix.startswith("gs://"):
+            return []
         try:
-            if prefix and prefix.startswith("gs://"):
-                from opteryx_catalog.clients import shared_storage_client
-
-                _, rest = prefix.split("://", 1)
-                parts = rest.split("/", 1)
-                bucket_name = parts[0]
-                object_prefix = parts[1] if len(parts) > 1 else ""
-
-                client = shared_storage_client()
-                blobs = client.list_blobs(bucket_name, prefix=object_prefix)
-                return [f"gs://{bucket_name}/{b.name}" for b in blobs]
+            return self.list_files_or_raise(prefix)
         except Exception:
             # Be conservative: on any failure return empty list so callers
             # (deep-clean / expiration) can continue without crashing. Both
@@ -781,10 +773,19 @@ class GcsFileIO(FileIO):
             logger.warning("Listing %s failed; reporting no files", prefix, exc_info=True)
             return []
 
-        return []
-
     # alias
     ls = list_files
+
+    def list_files_or_raise(self, prefix: str) -> list:
+        """`list_files` for a caller that must tell "no files" from "could not look"."""
+        if not prefix or not prefix.startswith("gs://"):
+            raise ValueError(f"Not a gs:// prefix: {prefix!r}")
+
+        from opteryx_catalog.clients import shared_storage_client
+
+        bucket_name, _, object_prefix = prefix.removeprefix("gs://").partition("/")
+        blobs = shared_storage_client().list_blobs(bucket_name, prefix=object_prefix)
+        return [f"gs://{bucket_name}/{b.name}" for b in blobs]
 
     def list_files_with_stats(self, prefix: str) -> dict:
         """List files under a prefix with each object's age in ms and size.

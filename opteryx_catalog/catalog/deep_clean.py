@@ -354,12 +354,16 @@ class DatasetDeepClean:
 
         return manifest_files
 
-    def get_all_physical_files(self, dataset_location: str) -> set[str]:
+    def get_all_physical_files(self, dataset_location: str, *, strict: bool = False) -> set[str]:
         """
         Get all physical files in dataset storage location.
 
         Args:
             dataset_location: Base path of dataset (e.g., gs://bucket/dataset)
+            strict: Raise when the location cannot be listed, instead of
+                returning an empty set. The sweeps want the empty set: they
+                treat it as ambiguous and delete nothing. `drop_workspace` does
+                not: to it, "no files" means the storage is reclaimed.
 
         Returns:
             Set of all file paths in storage
@@ -373,6 +377,16 @@ class DatasetDeepClean:
         # separator so only true children of this dataset's location match.
         if dataset_location and not dataset_location.endswith("/"):
             dataset_location = dataset_location + "/"
+
+        if strict:
+            io = self.catalog.io
+            if hasattr(io, "list_files_or_raise"):
+                return set(io.list_files_or_raise(dataset_location))
+            if hasattr(io, "list_files"):
+                # A FileIO from outside this package. Whether a failure raises
+                # is up to it; nothing here can tell its empty from its failed.
+                return set(io.list_files(dataset_location))
+            raise OSError(f"{type(io).__name__} cannot list files under {dataset_location}")
 
         try:
             io = self.catalog.io

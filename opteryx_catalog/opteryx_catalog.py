@@ -9,6 +9,8 @@ import time
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
+from graphlib import CycleError
+from graphlib import TopologicalSorter
 from typing import Any
 
 from google.api_core.exceptions import InvalidArgument
@@ -2397,12 +2399,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # remain - silently producing partial data, or silently never
         # refreshing again if this was the last one. Consistent with
         # `rename_dataset`, which refuses for the same reason.
-        dependents = self._materialized_views_reading(identifier)
-        if dependents:
-            raise MaterializedViewError(
-                f"Cannot drop {identifier}: it is a source of materialized view(s) "
-                f"{', '.join(sorted(dependents))}. Drop those first."
-            )
+        self._refuse_drop_if_read(identifier, self._materialized_views_reading(identifier))
 
         # Refuse to drop a dataset that forks are standing on (docs/design/FORKS_DESIGN.md
         # S5.3). Their manifests name THIS dataset's files, and its storage is
@@ -2411,23 +2408,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # would eventually delete the bytes those forks are reading. Same shape
         # and same reason as the materialized-view refusal above.
         #
-        # Read before anything is deleted, and an unreadable registry refuses
-        # the drop rather than permitting it: "no forks" is the answer that
-        # destroys other people's data.
-        try:
-            forks = self.list_forks(identifier)
-        except Exception as exc:
-            raise ForkError(
-                f"Cannot establish whether {identifier} has forks ({exc}). Refusing to "
-                "drop it while that is unknown."
-            ) from exc
-        if forks:
-            names = sorted(row.get("fork") or "?" for row in forks)
-            raise ForkError(
-                f"Cannot drop {identifier}: it is the upstream of {len(names)} fork(s) "
-                f"({', '.join(names)}), whose data is its data. Detach them first "
-                f"(ALTER TABLE <fork> DETACH), or drop them."
-            )
+        # Read before anything is deleted.
+        self._refuse_drop_if_forked(identifier, self._fork_names_for_drop(identifier))
 
         # A fork being dropped releases its pins. Before its own document goes,
         # so that a failure here leaves the fork - and therefore the pin's
@@ -2518,6 +2500,38 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             author=author,
             location=location,
         )
+
+    # The refusals `drop_dataset` makes, held apart from it so `drop_workspace`
+    # can make the same ones, in the same words, before it deletes anything.
+
+    @staticmethod
+    def _refuse_drop_if_read(identifier: str, readers: Iterable[str]) -> None:
+        if readers:
+            raise MaterializedViewError(
+                f"Cannot drop {identifier}: it is a source of materialized view(s) "
+                f"{', '.join(sorted(readers))}. Drop those first."
+            )
+
+    def _fork_names_for_drop(self, identifier: str) -> list[str]:
+        """The forks registered on `identifier`. An unreadable registry refuses
+        the drop rather than permitting it: "no forks" is the answer that
+        destroys other people's data."""
+        try:
+            return sorted(row.get("fork") or "?" for row in self.list_forks(identifier))
+        except Exception as exc:
+            raise ForkError(
+                f"Cannot establish whether {identifier} has forks ({exc}). Refusing to "
+                "drop it while that is unknown."
+            ) from exc
+
+    @staticmethod
+    def _refuse_drop_if_forked(identifier: str, names: list[str]) -> None:
+        if names:
+            raise ForkError(
+                f"Cannot drop {identifier}: it is the upstream of {len(names)} fork(s) "
+                f"({', '.join(names)}), whose data is its data. Detach them first "
+                f"(ALTER TABLE <fork> DETACH), or drop them."
+            )
 
     def _blob_name(self, path: str) -> str:
         """Strip the `gs://<bucket>/` prefix off a path, leaving the blob name."""
@@ -2897,39 +2911,50 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         no storage is reclaimed, and the bound catalog is never called. The
         rest of this describes a workspace that domiciles its own data.
 
-        Drops every materialized view, then
-        every remaining dataset, then every view, then every now-empty
-        collection document itself, in every collection, their storage
-        reclaimed; policy.opteryx's access grants for this workspace
+        Drops every property graph and every task, then every materialized
+        view, then every remaining dataset, then every view, then every
+        now-empty collection document itself, in every collection, their
+        storage reclaimed; policy.opteryx's access grants for this workspace
         (`$policies/access` - a different service's data, sharing this same
         Firestore database, with no webhook consumer of its own to clean it
-        up); then the workspace's own `$properties` document. No grace
+        up); its favourites, fieldnotes, secrets and billing index; then the
+        workspace's own `$properties` document. No grace
         period, no restore - turning off `deletion_protection`
         (checked here, via `_assert_not_deletion_protected`) is the
         deliberate signal of intent; there is nothing left to undo, and
         nothing left in Firestore or on disk, after this returns.
 
-        Materialized views go first, workspace-wide, across a full pass over
-        every collection before any plain dataset in ANY collection is
-        touched - not per-collection interleaved with datasets. `drop_dataset`
-        refuses to drop a dataset that a materialized view still reads from
-        (see its own docstring), and that source can be in a different
-        collection than the MV, so a per-collection ordering would still
-        raise `MaterializedViewError` partway through whenever a source and
-        its MV don't happen to share a collection. `drop_materialized_view`
-        clears the MV's own refresh triggers before dropping its backing
-        dataset, which is what `drop_dataset`'s check on the *source*
-        actually reads - so by the time any plain dataset is reached, no
-        materialized view anywhere in this workspace can still be blocking
-        it. A materialized view whose SOURCE lives in a *different*
-        workspace entirely (only possible if egress_protection was off when
-        it was created) is out of scope here and still refuses correctly -
-        that is a real, external dependency this operation cannot and must
-        not silently override, not a bug in the ordering.
+        Property graphs and tasks go before anything that owns data.
+        `drop_collection` refuses a collection still holding either, and by
+        the time it is reached every dataset is gone: until 0.4.228 this
+        method dropped neither, so a workspace with one graph lost all its
+        tables and then raised `CollectionNotEmpty`, before any storage was
+        reclaimed and with the locations no longer readable by a re-run.
+        First also means no schedule or signal can start a task against a
+        half-dropped workspace. A task's own schedule or signal trigger goes
+        with it (see `drop_task`); a commit trigger that fires a task lives on
+        the dataset whose commits fire it, and goes with that dataset.
 
-        Reuses `drop_dataset`/`drop_view`/`drop_materialized_view` per item,
-        none of which touch storage, and then reclaims that storage itself,
-        inline. Every dataset's location is read BEFORE the drops begin, while
+        Any new kind of object `drop_collection` counts in its `holders` must
+        be dropped here too.
+
+        Everything that would refuse a drop is looked for BEFORE the first
+        delete, across every collection (see `_plan_dataset_drops`), so a
+        refusal leaves the workspace as it was: a locked collection
+        (`CollectionLocked`) or dataset (`DatasetLocked`), a dataset with a fork
+        in another workspace (`ForkError`), and a dataset read by a materialized
+        view in another workspace (`MaterializedViewError`). The last two are
+        real, external dependencies this operation must not silently override.
+        A blocker created while the drop is running can still stop it partway.
+
+        Datasets and materialized views then go in dependency order,
+        workspace-wide: a materialized view before the datasets it reads, a fork
+        before its upstream, whatever collections they are in. `drop_dataset`
+        refuses the other way round.
+
+        Reuses the public per-kind drops (`drop_dataset`, `drop_task` and so
+        on) per item, none of which touch storage, and then reclaims that
+        storage itself, inline. Every dataset's location is read BEFORE the drops begin, while
         the dataset documents still exist to be read - the one moment those
         locations are known to be correct. Nothing is persisted and nothing is
         deferred, so there is no window in which a recorded location could come
@@ -2938,21 +2963,14 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         next ran, breaking this method's promise that nothing is left on disk
         after it returns.
 
-        A dataset held by its own per-asset `locked-by` lock raises
-        `DatasetLocked` out of `drop_dataset` and stops this partway
-        through, the same as it would dropping that one dataset directly -
-        clear the lock and re-run, rather than this silently skipping it.
-
-        A reclaim failure on any one location (e.g. a storage listing error)
-        raises `WorkspaceStorageReclaimFailed` rather than letting the drop
-        finish anyway - `$properties` is deliberately NOT deleted in that
-        case, because deleting it removes the only way to construct a
-        normal handle on this workspace again to retry the leftover
-        location(s). Every dataset/view/collection has still been dropped
-        by that point; only the storage confirmation and the final
-        `$properties` delete are held back. Re-run `drop_workspace` once
-        the underlying storage issue is resolved - it re-reads what is
-        physically there rather than replaying a record.
+        A reclaim failure on any one location (it could not be listed, or a file
+        in it would not delete) raises `WorkspaceStorageReclaimFailed` rather than reporting a
+        clean drop. Every dataset/view/collection has been dropped by that
+        point, and their documents were the only record of the locations, so
+        the files left behind wait for the orphan sweep: a re-run does NOT
+        retry them. What a re-run does is finish the drop - the access grants,
+        the other workspace-level documents and `$properties`, all held back by
+        the failure - and it reports success without looking at storage again.
 
         Raises `WorkspaceDeletionProtected` if the workspace is
         deletion-protected. This is the only thing that flag ever guarded -
@@ -2981,20 +2999,55 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # backing datasets too, whatever their `dataset-type`. This is the only
         # point at which these locations are known-correct, and they are used
         # before this call returns - never written down.
+        #
+        # The same pass looks for locks, for the reason `_plan_dataset_drops`
+        # gives: nothing below this block may run until every refusal is ruled out.
         doomed_locations = []
         for collection in collections:
+            collection_data = self._collection_ref(collection).get().to_dict() or {}
+            if collection_data.get("locked-by") is not None:
+                raise CollectionLocked(f"Collection is locked: {collection}")
             for dataset_doc in self._datasets_collection(collection).stream():
-                location = (dataset_doc.to_dict() or {}).get("location")
-                if location:
-                    doomed_locations.append(location)
+                data = dataset_doc.to_dict() or {}
+                if data.get("locked-by") is not None:
+                    raise DatasetLocked(f"Dataset is locked: {collection}.{dataset_doc.id}")
+                if data.get("dataset-type") == MATERIALIZED_VIEW_TYPE:
+                    for source in data.get("source-tables") or []:
+                        # Raises for a source in another workspace, whose refresh
+                        # trigger this handle cannot remove.
+                        self._local_parts(source)
+                if data.get("location"):
+                    doomed_locations.append(data["location"])
+        dataset_drops = self._plan_dataset_drops(collections)
 
+        # Before any dataset, because drop_collection refuses a collection that
+        # still holds either: found only there, they stop the drop after every
+        # table is gone and before any storage is reclaimed.
         for collection in collections:
-            for mv in list(self.list_materialized_views(collection)):
-                self.drop_materialized_view(f"{collection}.{mv}", author=author)
+            for graph in list(self.list_property_graphs(collection)):
+                self.drop_property_graph((collection, graph), author=author)
+            for task in list(self.list_tasks(collection)):
+                self.drop_task((collection, task), author=author)
 
-        for collection in collections:
-            for dataset in list(self.list_datasets(collection)):
-                self.drop_dataset(f"{collection}.{dataset}", author=author)
+        for identifier, is_view, forks in dataset_drops:
+            # Every reader and fork in this workspace has gone by now, and
+            # normally took its record on this dataset with it. One left by a
+            # clone or registration that failed partway has nothing to take it,
+            # and would refuse this drop for something that does not exist.
+            for trigger in self.list_triggers(identifier):
+                target = trigger.get("target-view")
+                if (
+                    trigger.get("kind") == MV_REFRESH_TRIGGER_KIND
+                    and target
+                    and self._is_local(target)
+                ):
+                    self.drop_trigger(identifier, trigger["name"], author=author, missing_ok=True)
+            for fork in forks:
+                self.deregister_fork(identifier, fork)
+            if is_view:
+                self.drop_materialized_view(identifier, author=author)
+            else:
+                self.drop_dataset(identifier, author=author)
 
         for collection in collections:
             for view in list(self.list_views(collection)):
@@ -3026,7 +3079,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         failed = []
         for location in doomed_locations:
             try:
-                files = lister.get_all_physical_files(location)
+                files = lister.get_all_physical_files(location, strict=True)
             except Exception as exc:  # noqa: BLE001 - storage listing boundary
                 logger.error("Could not list files under %s: %s", location, exc)
                 failed.append({"location": location, "reason": "list-failed", "error": str(exc)})
@@ -3043,17 +3096,17 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 )
 
         if failed:
-            # Must not proceed to delete $properties: once it's gone there is
-            # no way to construct a normal handle on this workspace again to
-            # retry whatever storage this left behind - see
-            # WorkspaceStorageReclaimFailed's docstring.
+            # Stops short of $properties so the failure is reported before the
+            # workspace is gone, and a re-run can finish the drop. It cannot
+            # retry these locations - see WorkspaceStorageReclaimFailed.
             raise WorkspaceStorageReclaimFailed(
                 f"Dropped every dataset/view in {self.workspace!r}, but "
                 f"{len(failed)} of {len(doomed_locations)} "
                 f"storage location(s) could not be confirmed reclaimed: "
-                f"{failed}. The workspace's $properties document was NOT "
-                f"deleted - re-run the drop once the underlying storage "
-                f"issue is resolved."
+                f"{failed}. Files left there wait for the orphan sweep; "
+                f"re-running the drop does not retry them. The workspace's "
+                f"$properties document was NOT deleted - re-run the drop to "
+                f"finish removing the workspace."
             )
 
         # $policies/access is policy.opteryx's own data - the access grants
@@ -3090,6 +3143,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # reason as the favourites.
         self._delete_fieldnotes()
 
+        # Customer secrets (`$secrets/items`, see secrets/store.py). Sealed
+        # under the billing account's key and bound to this workspace's NAME,
+        # so if the same account reuses the name they open again: credentials
+        # for someone's storage, live in a workspace nobody gave them to.
+        self._delete_subcollection(self._secrets_collection())
+
         # The billing index (`$billing/billing-account`), for a sharper reason
         # than the grants: the account listing and the storage-billing sweep
         # are DRIVEN by it. Left behind, a dropped workspace does not merely
@@ -3120,6 +3179,54 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             resource=self.workspace,
             author=author,
         )
+
+    def _is_local(self, table: str) -> bool:
+        """Whether a stored dataset name, qualified or relative, is in this workspace."""
+        parts = table.split(".")
+        return len(parts) == 2 or (len(parts) > 2 and parts[0] == self.workspace)
+
+    def _plan_dataset_drops(self, collections: list[str]) -> list[tuple[str, bool, list[str]]]:
+        """Every dataset in `collections`, in an order `drop_dataset` accepts.
+
+        Returns `(identifier, is a materialized view, its forks)`, with each
+        materialized view ahead of the datasets it reads and each fork ahead of
+        its upstream. Both rules in ONE order, because they interleave: a view
+        can read a fork of another view.
+
+        Reads only, and raises what `drop_dataset` would - `ForkError`,
+        `MaterializedViewError` - for a fork or a view in another workspace.
+        `drop_workspace` calls it before deleting anything: raised by
+        `drop_dataset` itself, the same refusal comes after other tables have
+        gone, before their storage is reclaimed, and with their locations no
+        longer readable by a re-run.
+        """
+        views = [f"{c}.{name}" for c in collections for name in self.list_materialized_views(c)]
+        is_view = dict.fromkeys(views, True)
+        for collection in collections:
+            for name in self.list_datasets(collection):
+                is_view.setdefault(f"{collection}.{name}", False)
+
+        forks: dict[str, list[str]] = {}
+        order: TopologicalSorter[str] = TopologicalSorter()
+        for identifier in is_view:
+            readers = self._materialized_views_reading(identifier)
+            self._refuse_drop_if_read(identifier, [r for r in readers if not self._is_local(r)])
+            names = self._fork_names_for_drop(identifier)
+            self._refuse_drop_if_forked(identifier, [n for n in names if not self._is_local(n)])
+            forks[identifier] = names
+            first = {".".join(self._local_parts(name)) for name in (*readers, *names)}
+            # One with no document of its own is a leftover record, not a drop.
+            order.add(identifier, *sorted(first & is_view.keys()))
+        try:
+            ordered = list(order.static_order())
+        except CycleError as exc:
+            # A view redefined to read a fork of itself.
+            raise MaterializedViewError(
+                f"Cannot drop workspace {self.workspace}: its materialized views and forks "
+                f"depend on each other in a loop ({' -> '.join(exc.args[1])}). Drop one of "
+                "the views, or detach the fork, first."
+            ) from exc
+        return [(identifier, is_view[identifier], forks[identifier]) for identifier in ordered]
 
     def _delete_fieldnotes(self) -> None:
         """Clear `$fieldnotes`: its items, every star list, then the document."""
@@ -3173,6 +3280,9 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # And the fieldnotes, for the reason drop_workspace gives: a page
         # left behind runs against whatever is created under this name next.
         self._delete_fieldnotes()
+
+        # And the secrets, for the reason drop_workspace gives.
+        self._delete_subcollection(self._secrets_collection())
 
         # And the billing index, for the reason drop_workspace gives: it is
         # what the account listing and billing attribution read, so a stale
@@ -4615,12 +4725,17 @@ class OpteryxCatalog(SecretsMixin, Metastore):
     def drop_task(self, identifier: str | tuple, author: str | None = None) -> None:
         """Drop a task. A task owns no storage, so nothing is reclaimed.
 
-        Triggers that fire it are NOT swept here: a trigger lives on the dataset
-        that fires it, and reaching across to delete other datasets' documents
-        from a drop is how a partial failure leaves a dataset with a trigger
-        nobody can see. `fire_tasks` treats a trigger whose task is gone as a
-        failure it reports, which is recoverable; a silently half-dropped
-        trigger is not.
+        Its OWN trigger - the schedule or signal held under the task's document -
+        goes with it. Left behind, a schedule keeps firing: the clock finds due
+        triggers with a collection-group query, which does not care that the
+        task above them is gone.
+
+        Commit triggers that fire it are NOT swept here: those live on the
+        dataset whose commits fire it, and reaching across to delete other
+        datasets' documents from a drop is how a partial failure leaves a
+        dataset with a trigger nobody can see. `fire_tasks` treats a trigger
+        whose task is gone as a failure it reports, which is recoverable; a
+        silently half-dropped trigger is not.
         """
         if not author:
             raise ValueError("author must be provided when dropping a task")
@@ -4632,10 +4747,11 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         self._delete_subcollection(doc_ref.collection("statement"))
         # Subscriptions are a property of the task: the task is gone, so there is
-        # nothing left to notify about. Safe to sweep here in a way triggers are
-        # not, because these documents live under the task's OWN document - this
-        # reaches across to nothing.
+        # nothing left to notify about. Safe to sweep here in a way commit
+        # triggers are not, because these documents live under the task's OWN
+        # document - this reaches across to nothing.
         self._delete_subcollection(doc_ref.collection(LISTENERS_SUBCOLLECTION))
+        self._delete_subcollection(doc_ref.collection(TRIGGERS_SUBCOLLECTION))
         doc_ref.delete()
 
         emit_audit(

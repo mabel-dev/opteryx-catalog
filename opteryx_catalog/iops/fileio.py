@@ -64,6 +64,10 @@ class FileIO:
     # alias commonly used by other FileIO implementations
     ls = list_files
 
+    def list_files_or_raise(self, prefix: str) -> list:
+        """`list_files` for a caller that must tell "no files" from "could not look"."""
+        raise OSError(f"{type(self).__name__} cannot list files under {prefix}")
+
     delete_many = _BaseFileIO.delete_many
 
 
@@ -233,6 +237,10 @@ class GcsFileIO(FileIO):
 
     # alias
     ls = list_files
+
+    def list_files_or_raise(self, prefix: str) -> list:
+        """`list_files` for a caller that must tell "no files" from "could not look"."""
+        return self._impl.list_files_or_raise(prefix)
 
 
 # Centralized Parquet write options used across the codebase when writing

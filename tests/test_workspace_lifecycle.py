@@ -513,6 +513,10 @@ def _with_dataset_locations(catalog, locations_by_collection):
         def stream(self):
             return iter(self._docs)
 
+        def document(self, doc_id):
+            # Holding no triggers and no forks, which is what the drop asks of it.
+            return _DocRef(doc_id)
+
     catalog._datasets_collection = lambda c: _Coll(
         [_Doc({"location": loc}) for loc in locations_by_collection.get(c, [])]
     )
@@ -548,7 +552,7 @@ def test_drop_workspace_deletes_storage_inline_by_exact_path():
         def __init__(self, cat, author=None, agent=None):
             pass
 
-        def get_all_physical_files(self, location):
+        def get_all_physical_files(self, location, strict=False):
             return files[location]
 
     with (
@@ -564,10 +568,10 @@ def test_drop_workspace_deletes_storage_inline_by_exact_path():
 
 
 def test_drop_workspace_raises_and_keeps_properties_doc_when_reclaim_fails():
-    """If any location can't be confirmed reclaimed, drop_workspace must not
-    delete $properties anyway - doing so would orphan the failed file(s)
-    permanently, since nothing could ever construct a normal handle on this
-    workspace again to retry them."""
+    """If any location can't be confirmed reclaimed, drop_workspace must say so
+    rather than report a clean drop, and leave $properties for a re-run to
+    finish with. The re-run does not retry the storage - see
+    test_a_rerun_after_a_failed_reclaim_finishes_the_drop_but_not_the_storage."""
     catalog, catalog_collection, _dropped, _log = _catalog_with_contents(
         props_data={"deletion_protection": False},
         collections={"coll1": {"datasets": ["tbl1"]}},
@@ -579,7 +583,7 @@ def test_drop_workspace_raises_and_keeps_properties_doc_when_reclaim_fails():
         def __init__(self, cat, author=None, agent=None):
             pass
 
-        def get_all_physical_files(self, location):
+        def get_all_physical_files(self, location, strict=False):
             raise OSError("storage unavailable")
 
     with (
