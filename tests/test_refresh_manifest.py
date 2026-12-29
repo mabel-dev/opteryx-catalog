@@ -264,8 +264,12 @@ def test_min_max_lengths_for_numeric_columns():
     # Create a Morsel with various numeric types
     table = Morsel()
     table.append_vector("int_col", vector_from_sequence([1, 2, 3, 4, 5], dtype="INTEGER"))
-    table.append_vector("float_col", vector_from_sequence([1.1, 2.2, 3.3], dtype="DOUBLE"))
-    table.append_vector("bool_col", vector_from_sequence([True, False, True], dtype="BOOLEAN"))
+    table.append_vector(
+        "float_col", vector_from_sequence([1.1, 2.2, 3.3, 4.4, 5.5], dtype="DOUBLE")
+    )
+    table.append_vector(
+        "bool_col", vector_from_sequence([True, False, True, False, True], dtype="BOOLEAN")
+    )
     data = write_parquet(table, compression="zstd")
 
     # Build manifest entry
