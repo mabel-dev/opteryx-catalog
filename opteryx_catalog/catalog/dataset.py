@@ -3421,7 +3421,7 @@ class SimpleDataset(Dataset):
 
         A head that moved since ``baseline_snapshot_id`` (the snapshot the pass was
         planned against) is committed over when every commit since added rows or changed
-        none (`_compaction_may_rebase_over`), and refused otherwise. A lost pointer swap
+        none (`_only_safe_commits_since`), and refused otherwise. A lost pointer swap
         is rebuilt on the new head once, under the same check (COMPACTION_COMMIT_ATTEMPTS).
         """
         entries = self._manifest_entries(entries, manifest, "compaction_commit")
@@ -3493,9 +3493,9 @@ class SimpleDataset(Dataset):
                 context={"dataset": self.identifier},
             )
 
-    def _compaction_may_rebase_over(self, baseline_snapshot_id: int) -> bool:
-        """Whether a compaction planned against `baseline_snapshot_id` may commit on the
-        current head instead.
+    def _only_safe_commits_since(self, baseline_snapshot_id: int) -> bool:
+        """Whether a compaction or a merge planned against `baseline_snapshot_id` may
+        commit on the current head instead.
 
         The mirror of an append's rebase (`_rebase_onto_current`), and the same list:
         every commit since the baseline must add rows or change none
@@ -3504,6 +3504,10 @@ class SimpleDataset(Dataset):
         A streaming table takes an append every minute or so, and refusing on any moved
         head meant its compaction lost that race on most passes (opteryx.fleet.metrics,
         2026-12-08: three of four).
+
+        A MERGE, UPDATE or DELETE asks the same question (`merge_commit`): over a commit
+        that changed or removed rows it would keep its own copy of a row beside the
+        winner's (architect, 2026-12-29).
 
         Being allowed over the commits is half of it. `_stage_compaction` still requires
         every retired file to be in the CURRENT manifest (a compaction in between that
@@ -3555,7 +3559,7 @@ class SimpleDataset(Dataset):
         if (
             baseline_snapshot_id is not None
             and self.metadata.current_snapshot_id != baseline_snapshot_id
-            and not self._compaction_may_rebase_over(baseline_snapshot_id)
+            and not self._only_safe_commits_since(baseline_snapshot_id)
         ):
             raise CompactionInvariantError(
                 "dataset changed during compaction; refusing to overwrite a concurrent commit"
@@ -3658,6 +3662,7 @@ class SimpleDataset(Dataset):
         produced_by: str | None = None,
         entries: Iterable[dict] | None = None,
         manifest: bytes | None = None,
+        baseline_snapshot_id: Any = _NO_SNAPSHOT_EXPECTATION,
     ) -> Snapshot:
         """Register data files AND mark row ordinals deleted, in ONE snapshot.
 
@@ -3695,6 +3700,14 @@ class SimpleDataset(Dataset):
         what is committed — UPDATE and DELETE are MERGE with a degenerate
         source, and reach here through this same method — only what the history
         says ran.
+
+        `baseline_snapshot_id` is the snapshot the statement READ (None: the dataset
+        had none). If the head has moved since, the commit is refused with
+        `SnapshotRaceError` unless every commit in between added rows or changed none
+        (`_only_safe_commits_since`) and left every file in `positions` in place. An
+        insert-only merge names no positions, so only this can tell that another
+        writer already inserted its rows. Not stated, nothing is checked: an engine
+        older than the argument.
         """
         entries = self._manifest_entries(entries, manifest, "merge_commit")
         if operation not in self.MERGE_OPERATIONS:
@@ -3734,6 +3747,19 @@ class SimpleDataset(Dataset):
         #
         # A snapshot that exists but names no manifest is NOT this case - that
         # is a broken commit, not a fresh relation - and keeps refusing.
+        head = self.metadata.current_snapshot_id
+        moved = (
+            baseline_snapshot_id is not _NO_SNAPSHOT_EXPECTATION and head != baseline_snapshot_id
+        )
+        # A None baseline names no schema to compare the current one with, so it is refused.
+        if moved and (
+            baseline_snapshot_id is None or not self._only_safe_commits_since(baseline_snapshot_id)
+        ):
+            raise SnapshotRaceError(
+                f"{self.identifier} moved from snapshot {baseline_snapshot_id} to {head} during "
+                f"this {operation}, by a commit that may have changed the rows it read"
+            )
+
         prev_snap = self.snapshot(None)
         entries: list[dict] = []
         if prev_snap is not None:
@@ -3744,6 +3770,11 @@ class SimpleDataset(Dataset):
         by_path = {e.get("file_path"): e for e in entries}
 
         missing = [p for p in positions if p not in by_path]
+        if missing and moved:
+            raise SnapshotRaceError(
+                f"{self.identifier} moved from snapshot {baseline_snapshot_id} to {head} during "
+                f"this {operation}, which removed file(s) it read: {sorted(missing)[:3]}"
+            )
         if missing:
             raise ValueError(
                 f"merge_commit: file(s) not in the current manifest of {self.identifier}: "
