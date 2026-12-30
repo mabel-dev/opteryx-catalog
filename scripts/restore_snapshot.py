@@ -2,8 +2,8 @@
 """
 Recover an expired snapshot from GCS soft-delete, into a NEW dataset.
 
-The bucket keeps deleted objects for a fixed retention period (7 days on
-`opteryx_data`). Within that window every data file and manifest a snapshot
+The bucket keeps deleted objects for a fixed retention period (its soft-delete
+policy; docs/RESTORE_RUNBOOK.md). Within that window every data file and manifest a snapshot
 referenced is still physically present, just flagged deleted - so a snapshot
 that garbage collection removed can be reconstructed, provided you can still
 work out which objects it referenced.
@@ -46,6 +46,19 @@ USAGE
     # Plan the full restore (no copying without --execute).
     restore_snapshot.py restore <workspace> <collection.dataset> <snapshot_id> \
         --target <collection.dataset> [--execute]
+
+A DROPPED TABLE OR WORKSPACE
+----------------------------
+The commands above need the dataset to still be in the catalog. A drop removes
+its documents, so these read them from a recovered copy of the catalog database
+instead, and put table and files back where they were. See docs/RESTORE_RUNBOOK.md.
+
+    restore_snapshot.py pause-maintenance --reason "restoring acme"
+    restore_snapshot.py restore-dropped <workspace> [<collection.dataset>] \
+        --from-database <recovered database> --at <its UTC time> [--execute]
+    restore_snapshot.py resume-maintenance
+
+Signs in with Application Default Credentials (`gcloud auth application-default login`).
 """
 
 from __future__ import annotations
@@ -54,6 +67,7 @@ import argparse
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 from datetime import datetime
 
@@ -64,7 +78,6 @@ ENV_KEYS = (
     "GCP_PROJECT_ID",
     "GCS_BUCKET",
     "FIRESTORE_DATABASE",
-    "GOOGLE_APPLICATION_CREDENTIALS",
 )
 
 
@@ -89,13 +102,6 @@ def _load_env(env_path: str) -> None:
     missing = sorted(k for k in ENV_KEYS if not os.environ.get(k))
     if missing:
         sys.exit(f"missing from env: {missing}")
-
-    creds = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
-    if not os.path.exists(creds):
-        candidate = os.path.join(os.path.dirname(env_path) or ".", creds)
-        if not os.path.exists(candidate):
-            sys.exit(f"credentials file not found: {creds}")
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = os.path.abspath(candidate)
 
 
 class SoftDeleteIndex:
@@ -476,6 +482,320 @@ def cmd_restore(args) -> None:
     )
 
 
+# --- dropped tables and workspaces -------------------------------------------
+
+# Read by xb500's app/middleware/platform_mode.py, beside `platform_mode` in the
+# same configuration document. Refuses only the jobs that delete or rewrite files.
+MAINTENANCE_FIELD = "maintenance_paused"
+
+
+class RestoreRefused(Exception):
+    """The restore cannot be done safely. Nothing was written to the catalog."""
+
+
+def _config_document():
+    from google.cloud import firestore
+
+    project = os.environ["GCP_PROJECT_ID"]
+    # `database` is omitted: the client percent-encodes a literal "(default)".
+    ref = firestore.Client(project=project).collection("config").document(project)
+    if not ref.get().exists:
+        sys.exit(f"configuration document config/{project} not found")
+    return ref
+
+
+def cmd_pause_maintenance(args) -> None:
+    _config_document().update(
+        {MAINTENANCE_FIELD: {"reason": args.reason, "set_at": datetime.now(UTC)}}
+    )
+    print(
+        "clean-up jobs are paused; customers are unaffected."
+        "\nA run that had already started still finishes: check xb500 has none in progress."
+        "\nRun resume-maintenance when the restore is done."
+    )
+
+
+def cmd_resume_maintenance(args) -> None:
+    from google.cloud import firestore
+
+    _config_document().update({MAINTENANCE_FIELD: firestore.DELETE_FIELD})
+    print("clean-up jobs are running again")
+
+
+def _copy_tree(source_ref, target_ref) -> None:
+    """Copy a document after everything beneath it, so it appears only when whole.
+
+    shortcut: one read per document, so minutes for tens of thousands of
+    snapshots; batch the reads if a restore is ever slow because of it.
+    """
+    for source_collection in source_ref.collections():
+        target_collection = target_ref.collection(source_collection.id)
+        # list_documents, not stream: a document that holds only subcollections
+        # does not exist to stream.
+        for child in source_collection.list_documents():
+            _copy_tree(child, target_collection.document(child.id))
+    snapshot = source_ref.get()
+    if snapshot.exists:
+        target_ref.set(snapshot.to_dict() or {})
+
+
+def _datasets(root) -> dict[str, tuple[object, dict]]:
+    """{collection.dataset: (reference, data)} for one workspace's root collection."""
+    return {
+        f"{collection.id}.{doc.id}": (
+            collection.collection("datasets").document(doc.id),
+            doc.to_dict() or {},
+        )
+        for collection in root.list_documents()
+        for doc in collection.collection("datasets").stream()
+    }
+
+
+class PointInTimeFiles:
+    """The objects that were live under one location at a moment, and how to get them back."""
+
+    def __init__(self, client, location: str, at: datetime):
+        if not location.startswith("gs://"):
+            raise RestoreRefused(f"not a gs:// location: {location}")
+        bucket_name, _, prefix = location[len("gs://") :].partition("/")
+        if not prefix.strip("/"):
+            raise RestoreRefused(f"location is a whole bucket: {location}")
+        prefix = prefix.rstrip("/") + "/"
+        self.bucket = client.bucket(bucket_name)
+        live = {blob.name: blob for blob in client.list_blobs(bucket_name, prefix=prefix)}
+        self.live = set(live)
+        self.to_restore: list = []
+        for blob in client.list_blobs(bucket_name, prefix=prefix, soft_deleted=True):
+            if not (blob.time_created <= at < blob.soft_delete_time):
+                continue
+            current = live.get(blob.name)
+            if current is None:
+                self.to_restore.append(blob)
+            elif current.crc32c != blob.crc32c:
+                raise RestoreRefused(
+                    f"gs://{bucket_name}/{blob.name} has been written again since {at.isoformat()}"
+                )
+
+    def restore(self) -> None:
+        def one(blob):
+            self.bucket.restore_blob(blob.name, generation=blob.generation)
+
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(one, self.to_restore))
+        self.live.update(blob.name for blob in self.to_restore)
+
+
+def _missing_files(client, dataset_ref, files: PointInTimeFiles) -> dict[str, list[str]]:
+    """{snapshot id: paths it needs that are not there}, for every retained snapshot."""
+    from opteryx_catalog.catalog.manifest import read_manifest_rows
+    from opteryx_catalog.catalog.metadata import snapshot_is_tombstoned
+
+    def present(path: str) -> bool:
+        bucket_name, _, name = path.removeprefix("gs://").partition("/")
+        if bucket_name == files.bucket.name and name in files.live:
+            return True
+        # A clone names files outside its own location.
+        return client.bucket(bucket_name).blob(name).exists()
+
+    missing: dict[str, list[str]] = {}
+    checked: dict[str, bool] = {}
+    for doc in dataset_ref.collection("snapshots").stream():
+        data = doc.to_dict() or {}
+        manifest = data.get("manifest")
+        if snapshot_is_tombstoned(data) or not manifest:
+            continue
+        if not present(manifest):
+            missing[doc.id] = [manifest]
+            continue
+        bucket_name, _, name = manifest.removeprefix("gs://").partition("/")
+        rows = read_manifest_rows(client.bucket(bucket_name).blob(name).download_as_bytes())
+        for row in rows:
+            for path in (row.get("file_path"), row.get("delete_file_path")):
+                if not path:
+                    continue
+                if path not in checked:
+                    checked[path] = present(path)
+                if not checked[path]:
+                    missing.setdefault(doc.id, []).append(path)
+    return missing
+
+
+def restore_dropped(
+    recovered_root,
+    live_root,
+    storage_client,
+    workspace: str,
+    at: datetime,
+    dataset: str | None = None,
+    execute: bool = False,
+    allow_partial: bool = False,
+) -> None:
+    """Put a dropped table (or, with no `dataset`, workspace) back where it was.
+
+    Files first, then a check that every retained snapshot can be read, then the
+    catalog documents - so a failure leaves unclaimed files, never a table that
+    names files which are not there. Safe to re-run after a failure.
+    """
+    from opteryx_catalog.opteryx_catalog import MATERIALIZED_VIEW_TYPE
+    from opteryx_catalog.opteryx_catalog import TRIGGERS_SUBCOLLECTION
+    from opteryx_catalog.opteryx_catalog import OpteryxCatalog
+
+    recovered = _datasets(recovered_root)
+    live = _datasets(live_root)
+
+    if dataset is None:
+        if not recovered_root.document("$properties").get().exists:
+            raise RestoreRefused(f"workspace {workspace!r} is not in the recovered database")
+        if live_root.document("$properties").get().exists:
+            raise RestoreRefused(
+                f"workspace {workspace!r} exists now; restore its tables one at a time"
+            )
+        wanted = dict(recovered)
+    else:
+        if not live_root.document("$properties").get().exists:
+            raise RestoreRefused(f"workspace {workspace!r} does not exist; restore it whole")
+        if dataset not in recovered:
+            raise RestoreRefused(f"{dataset} is not in the recovered database")
+        if dataset in live:
+            raise RestoreRefused(f"{dataset} exists now; use inventory/inspect/restore")
+        wanted = {dataset: recovered[dataset]}
+
+    # The upstream forgot a fork when it was dropped, so nothing holds the
+    # upstream's files for it any more.
+    left_out = []
+    for identifier, (_ref, data) in list(wanted.items()):
+        fork = data.get("fork")
+        if not fork:
+            continue
+        upstream = str((fork.get("source") or {}).get("dataset") or "")
+        if dataset is None and upstream.split(".")[0] == workspace:
+            continue
+        left_out.append(identifier)
+        del wanted[identifier]
+    if left_out and (dataset is not None or not allow_partial):
+        raise RestoreRefused(f"fork(s) whose upstream no longer knows them: {', '.join(left_out)}")
+
+    claimed = {data.get("location"): name for name, (_ref, data) in live.items()}
+    files: dict[str, PointInTimeFiles] = {}
+    for identifier, (_ref, data) in sorted(wanted.items()):
+        location = data.get("location")
+        if not location:
+            print(f"  {identifier}: no storage of its own")
+            continue
+        if location in claimed and claimed[location] != identifier:
+            raise RestoreRefused(
+                f"{identifier}: {location} now belongs to {claimed[location]} (renamed?)"
+            )
+        files[identifier] = PointInTimeFiles(storage_client, location, at)
+        print(
+            f"  {identifier}: {len(files[identifier].to_restore)} file(s) to un-delete, "
+            f"{len(files[identifier].live)} still there"
+        )
+    for identifier in left_out:
+        print(f"  {identifier}: LEFT OUT, a fork whose upstream no longer knows it")
+
+    if not execute:
+        print("\nplan only - nothing changed. Re-run with --execute to perform it.")
+        return
+
+    incomplete = {}
+    for identifier, found in files.items():
+        found.restore()
+        ref, data = wanted[identifier]
+        missing = _missing_files(storage_client, ref, found)
+        if not missing:
+            continue
+        incomplete[identifier] = missing
+        for snapshot_id, paths in sorted(missing.items()):
+            print(f"  {identifier} snapshot {snapshot_id}: {len(paths)} missing, e.g. {paths[0]}")
+        if str(data.get("current-snapshot-id")) in missing:
+            raise RestoreRefused(f"{identifier}: its current data is incomplete")
+    if incomplete and not allow_partial:
+        raise RestoreRefused(
+            f"older versions are incomplete in {', '.join(incomplete)}; "
+            "--allow-partial restores the tables without them"
+        )
+
+    if dataset is None:
+        for document in recovered_root.list_documents():
+            if document.id == "$properties":
+                continue
+            target = live_root.document(document.id)
+            if left_out and any(name.startswith(f"{document.id}.") for name in left_out):
+                _copy_collection_without(document, target, left_out)
+            else:
+                _copy_tree(document, target)
+        # Last: until it exists the workspace does not, and this can be re-run.
+        _copy_tree(recovered_root.document("$properties"), live_root.document("$properties"))
+    else:
+        collection, name = dataset.split(".", 1)
+        collection_ref = live_root.document(collection)
+        recovered_collection = recovered_root.document(collection).get()
+        if recovered_collection.exists and not collection_ref.get().exists:
+            collection_ref.set(recovered_collection.to_dict() or {})
+        ref, data = wanted[dataset]
+        _copy_tree(ref, collection_ref.collection("datasets").document(name))
+        if data.get("dataset-type") == MATERIALIZED_VIEW_TYPE:
+            # A view's refresh triggers live on the tables it reads.
+            trigger = OpteryxCatalog._mv_trigger_name(f"{workspace}.{dataset}")
+            for source in data.get("source-tables") or []:
+                source = source.removeprefix(f"{workspace}.")
+                if source not in live or source not in recovered:
+                    print(f"  WARNING: {source} is gone, so it will not refresh {dataset}")
+                    continue
+                source_trigger = recovered[source][0].collection(TRIGGERS_SUBCOLLECTION)
+                _copy_tree(
+                    source_trigger.document(trigger),
+                    live[source][0].collection(TRIGGERS_SUBCOLLECTION).document(trigger),
+                )
+
+    print(f"\nrestored {dataset or workspace}: {len(wanted)} table(s)")
+    if incomplete:
+        print(f"  older versions missing in: {', '.join(incomplete)}")
+    print("Compare row counts before telling anyone, then resume-maintenance.")
+
+
+def _copy_collection_without(source_ref, target_ref, left_out: list[str]) -> None:
+    """`_copy_tree` for a collection document, minus the datasets in `left_out`."""
+    for source_collection in source_ref.collections():
+        for child in source_collection.list_documents():
+            if source_collection.id == "datasets" and f"{source_ref.id}.{child.id}" in left_out:
+                continue
+            _copy_tree(child, target_ref.collection(source_collection.id).document(child.id))
+    snapshot = source_ref.get()
+    if snapshot.exists:
+        target_ref.set(snapshot.to_dict() or {})
+
+
+def cmd_restore_dropped(args) -> None:
+    from google.cloud import firestore
+    from google.cloud import storage
+
+    project = os.environ["GCP_PROJECT_ID"]
+    live_database = os.environ["FIRESTORE_DATABASE"]
+    if args.from_database == live_database:
+        sys.exit("--from-database must be the recovered copy, not the live catalog")
+    if args.execute and not (_config_document().get().to_dict() or {}).get(MAINTENANCE_FIELD):
+        sys.exit("clean-up jobs are running and would delete these files; pause-maintenance first")
+
+    at = args.at if args.at.tzinfo else args.at.replace(tzinfo=UTC)
+    try:
+        restore_dropped(
+            firestore.Client(project=project, database=args.from_database).collection(
+                args.workspace
+            ),
+            firestore.Client(project=project, database=live_database).collection(args.workspace),
+            storage.Client(project=project),
+            args.workspace,
+            at,
+            dataset=args.dataset,
+            execute=args.execute,
+            allow_partial=args.allow_partial,
+        )
+    except RestoreRefused as exc:
+        sys.exit(f"refused: {exc}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -494,10 +814,34 @@ def main() -> None:
             p.add_argument("--execute", action="store_true")
             p.add_argument("--allow-partial", action="store_true")
 
+    p = sub.add_parser("restore-dropped")
+    p.add_argument("workspace")
+    p.add_argument("dataset", nargs="?", help="collection.dataset; omit for the whole workspace")
+    p.add_argument("--from-database", required=True, help="recovered copy of the catalog database")
+    p.add_argument(
+        "--at",
+        required=True,
+        type=datetime.fromisoformat,
+        help="the moment that copy shows, UTC, e.g. 2027-01-05T09:00:00",
+    )
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--allow-partial", action="store_true")
+
+    p = sub.add_parser("pause-maintenance")
+    p.add_argument("--reason", required=True)
+    sub.add_parser("resume-maintenance")
+
     args = parser.parse_args()
     _load_env(args.env)
 
-    {"inventory": cmd_inventory, "inspect": cmd_inspect, "restore": cmd_restore}[args.command](args)
+    {
+        "inventory": cmd_inventory,
+        "inspect": cmd_inspect,
+        "restore": cmd_restore,
+        "restore-dropped": cmd_restore_dropped,
+        "pause-maintenance": cmd_pause_maintenance,
+        "resume-maintenance": cmd_resume_maintenance,
+    }[args.command](args)
 
 
 if __name__ == "__main__":
