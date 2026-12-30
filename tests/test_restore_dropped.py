@@ -270,3 +270,31 @@ def test_a_fork_of_another_workspace_is_never_restored():
 
     assert catalog._dataset_doc_ref("ops", "t").get().exists
     assert not catalog._dataset_doc_ref("ops", "f").get().exists
+
+
+def test_the_pause_is_written_where_the_services_read_it(monkeypatch):
+    """The 2026-12-30 drill: it went to `(default)`, and clean-up carried on."""
+    written = {}
+
+    class _Client:
+        def __init__(self, project, database=None):
+            self.path = [database]
+
+        def collection(self, name):
+            self.path.append(name)
+            return self
+
+        document = collection
+
+        def get(self):
+            return SimpleNamespace(exists=True)
+
+        def update(self, values):
+            written[tuple(self.path)] = values
+
+    monkeypatch.setattr("google.cloud.firestore.Client", _Client)
+    monkeypatch.setenv("GCP_PROJECT_ID", "proj")
+    tool.cmd_pause_maintenance(SimpleNamespace(reason="drill"))
+
+    assert written.keys() == {("config", "config", "proj")}
+    assert written["config", "config", "proj"][tool.MAINTENANCE_FIELD]["reason"] == "drill"

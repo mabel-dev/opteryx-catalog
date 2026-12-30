@@ -497,8 +497,11 @@ def _config_document():
     from google.cloud import firestore
 
     project = os.environ["GCP_PROJECT_ID"]
-    # `database` is omitted: the client percent-encodes a literal "(default)".
-    ref = firestore.Client(project=project).collection("config").document(project)
+    # The services' CONFIG_DATABASE. `(default)` still holds an old copy of this
+    # document that nothing reads: a pause written there pauses nothing.
+    ref = (
+        firestore.Client(project=project, database="config").collection("config").document(project)
+    )
     if not ref.get().exists:
         sys.exit(f"configuration document config/{project} not found")
     return ref
