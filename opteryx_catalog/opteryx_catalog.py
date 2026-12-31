@@ -5326,6 +5326,26 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             )
         self._delete_external_record(reference)
 
+    def refuse_rename_of_external_table(self, identifier: str, new_identifier: str) -> None:
+        """Raise if the table may not take the new name, on `rename_dataset`'s terms: it is a
+        materialized view, it has triggers (which name it), or a view, task or property graph
+        holds the name. Asked before the bound catalog is told to rename it; that catalog says
+        whether another table has the name."""
+        collection, name = self._local_parts(identifier)
+        doc = self._table_record_ref(collection, name).get()
+        if doc.exists and (doc.to_dict() or {}).get("dataset-type") == MATERIALIZED_VIEW_TYPE:
+            raise MaterializedViewError(f"Cannot rename a materialized view: {identifier}")
+        if self.list_triggers(f"{collection}.{name}"):
+            raise MaterializedViewError(
+                f"Cannot rename a dataset with triggers attached: {identifier}"
+            )
+        self.assert_name_free(*self._local_parts(new_identifier), "dataset")
+
+    def external_table_renamed(self, identifier: str) -> None:
+        """The bound catalog renamed the table: what was kept under its old name goes. That
+        is no trigger (`refuse_rename_of_external_table`), only the version it was last at."""
+        self._delete_external_record(self._table_record_ref(*self._local_parts(identifier)))
+
     def _delete_external_record(self, reference) -> None:
         for subcollection in (TRIGGERS_SUBCOLLECTION, "statement", LISTENERS_SUBCOLLECTION):
             self._delete_subcollection(reference.collection(subcollection))

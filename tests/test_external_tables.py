@@ -18,6 +18,7 @@ from opteryx_catalog import trigger_firing
 from opteryx_catalog.catalog.metastore import TableVersion
 from opteryx_catalog.exceptions import DatasetNotFound
 from opteryx_catalog.exceptions import MaterializedViewError
+from opteryx_catalog.exceptions import NameInUse
 from opteryx_catalog.exceptions import TaskNotFound
 from opteryx_catalog.opteryx_catalog import EXTERNAL_TABLES_SUBCOLLECTION
 from opteryx_catalog.opteryx_catalog import OpteryxCatalog
@@ -193,6 +194,30 @@ def test_a_table_a_view_reads_cannot_be_dropped(catalog):
     catalog.refuse_drop_of_external_table("s.src")
     assert not record(catalog, "mv").exists
     assert catalog.list_triggers("s.src") == []
+
+
+def test_a_table_is_renamed_only_when_nothing_names_it(catalog):
+    task(catalog)
+    on_commit(catalog)
+    with pytest.raises(MaterializedViewError, match="triggers"):
+        catalog.refuse_rename_of_external_table("s.src", "s.new")
+    catalog.create_materialized_view("s.mv", "SELECT 1", ["ws.s.other"], "alice")
+    with pytest.raises(MaterializedViewError, match="materialized view"):
+        catalog.refuse_rename_of_external_table("s.mv", "s.new")
+    with pytest.raises(NameInUse, match="task"):
+        catalog.refuse_rename_of_external_table("s.plain", "s.consume")
+    catalog.refuse_rename_of_external_table("s.plain", "s.new")
+
+
+def test_a_renamed_table_leaves_no_record_under_its_old_name(catalog):
+    task(catalog)
+    on_commit(catalog)
+    (trigger,) = catalog.list_triggers("s.src")
+    catalog.drop_trigger("s.src", trigger["name"], author="alice")
+    assert record(catalog, "src").exists
+    catalog.refuse_rename_of_external_table("s.src", "s.new")
+    catalog.external_table_renamed("s.src")
+    assert not record(catalog, "src").exists
 
 
 def test_a_dropped_table_leaves_nothing_for_the_next_one_of_its_name(catalog, jobs):
