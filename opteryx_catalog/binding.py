@@ -62,7 +62,9 @@ Beside the block, on the same document, is the workspace property `writes`
 (`ALTER WORKSPACE <name> SET writes TO ON|OFF`): whether Opteryx may write to a
 connected Iceberg catalog. It is read back here because whoever opens the catalog
 needs both and should not read the document twice, but it is not part of the
-binding: writing a binding leaves it alone and it does not move `version`.
+binding: writing a binding leaves it alone and it does not move `version`. So is
+`expire_snapshots`: whether `OPTIMIZE` may also remove the expired snapshots of its
+tables and delete their files.
 
 Writing a binding REPLACES the whole block, so the listing fields and the
 observed server identity do not survive it. That is the honest direction: a
@@ -95,6 +97,10 @@ PROPERTIES_DOC = "$properties"
 
 # Workspace `$properties` flag: whether Opteryx may write to the connected catalog.
 WRITES_PROPERTY = "writes"
+
+# Workspace `$properties` flag: whether OPTIMIZE also removes expired snapshots from the
+# connected catalog's tables and deletes their files.
+EXPIRE_SNAPSHOTS_PROPERTY = "expire_snapshots"
 
 # Keys the engine injects (workspace) or strips (connector, prefix) itself; a
 # config carrying them would be silently fought over, so it is rejected loudly.
@@ -131,6 +137,8 @@ class CatalogBinding:
     server_version: str | None = None
     # The workspace's `writes` property, not part of the block (module docstring).
     allow_writes: bool = False
+    # Its `expire_snapshots` property, likewise.
+    expire_snapshots: bool = False
 
 
 def _properties_ref(firestore_client, workspace: str):
@@ -218,6 +226,7 @@ def read_catalog_binding(firestore_client, workspace: str) -> CatalogBinding | N
         server_version=block.get("server-version"),
         # Only a stored True allows writes; a value that is anything else does not.
         allow_writes=document.get(WRITES_PROPERTY) is True,
+        expire_snapshots=document.get(EXPIRE_SNAPSHOTS_PROPERTY) is True,
     )
 
 

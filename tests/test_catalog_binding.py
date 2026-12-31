@@ -338,6 +338,16 @@ def test_only_a_stored_true_allows_writes(stored, allowed):
     assert read_catalog_binding(fs, "lake").allow_writes is allowed
 
 
+@pytest.mark.parametrize("stored, on", [(True, True), (False, False), ("true", False), (1, False)])
+def test_only_a_stored_true_expires_snapshots(stored, on):
+    fs = _FakeFirestore()
+    write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    assert read_catalog_binding(fs, "lake").expire_snapshots is False
+    fs.collection("lake").document("$properties").update({"expire_snapshots": stored})
+    binding = read_catalog_binding(fs, "lake")
+    assert (binding.expire_snapshots, binding.allow_writes) == (on, False)
+
+
 def test_a_connected_catalog_is_read_only_by_default():
     fs = _FakeFirestore()
     write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
