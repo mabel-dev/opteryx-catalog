@@ -72,6 +72,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .opteryx_catalog import EXTERNAL_TABLES_SUBCOLLECTION
 from .opteryx_catalog import MATERIALIZED_VIEW_TYPE
 from .opteryx_catalog import MV_REFRESH_TRIGGER_KIND
 from .opteryx_catalog import PLATFORM_IDENTITIES
@@ -102,15 +103,16 @@ def _finding(kind: str, path: str, detail: str) -> dict[str, str]:
     return {"kind": kind, "path": path, "detail": detail}
 
 
+def _table_ref(client, workspace: str, collection: str, dataset: str):
+    """The document a table's triggers hang off: for a table in the catalog a workspace is
+    bound to, its `external-tables` one, beside which its dataset document is a listing."""
+    parent = client.collection(workspace).document(collection)
+    external = parent.collection(EXTERNAL_TABLES_SUBCOLLECTION).document(dataset)
+    return external if external.get().exists else parent.collection("datasets").document(dataset)
+
+
 def _dataset_exists(client, workspace: str, collection: str, dataset: str) -> bool:
-    return (
-        client.collection(workspace)
-        .document(collection)
-        .collection("datasets")
-        .document(dataset)
-        .get()
-        .exists
-    )
+    return _table_ref(client, workspace, collection, dataset).get().exists
 
 
 def _task_exists(client, workspace: str, collection: str, task: str) -> bool:
@@ -236,8 +238,28 @@ def _check_window_source(
     return None
 
 
+def _check_table_triggers(
+    client, workspace: str, table_path: str, table_ref, edges: list[str]
+) -> list[dict[str, str]]:
+    """Findings for the triggers a table carries; its refresh targets are added to `edges`."""
+    findings = []
+    for doc in table_ref.collection(TRIGGERS_SUBCOLLECTION).stream():
+        trigger = doc.to_dict() or {}
+        for finding in (
+            _check_trigger(client, workspace, table_path, trigger),
+            _check_trigger_owner(table_path, trigger),
+        ):
+            if finding:
+                findings.append(finding)
+        if trigger.get("kind") == MV_REFRESH_TRIGGER_KIND:
+            target = _split_target(trigger.get("target-view") or "", workspace)
+            if target is not None:
+                edges.append(".".join(target))
+    return findings
+
+
 def _check_mv_sources(
-    client, workspace: str, collection_id: str, dataset_id: str, data: dict[str, Any]
+    client, workspace: str, view_path: str, view: str, data: dict[str, Any]
 ) -> list[dict[str, str]]:
     """Findings for MV sources missing their refresh trigger.
 
@@ -248,20 +270,18 @@ def _check_mv_sources(
     points back at this view.
     """
     findings = []
-    mv_qualified = f"{workspace}.{collection_id}.{dataset_id}"
+    mv_qualified = view
     for source in data.get("source-tables") or []:
         parts = _split_target(source, workspace)
         if parts is None:
             continue
         src_ws, src_coll, src_name = parts
-        source_ref = (
-            client.collection(src_ws).document(src_coll).collection("datasets").document(src_name)
-        )
+        source_ref = _table_ref(client, src_ws, src_coll, src_name)
         if not source_ref.get().exists:
             findings.append(
                 _finding(
                     "missing-source-trigger",
-                    f"{workspace}/{collection_id}/datasets/{dataset_id}",
+                    view_path,
                     f"source {source} does not exist",
                 )
             )
@@ -279,7 +299,7 @@ def _check_mv_sources(
             findings.append(
                 _finding(
                     "missing-source-trigger",
-                    f"{workspace}/{collection_id}/datasets/{dataset_id}",
+                    view_path,
                     f"source {source} has no refresh trigger targeting {mv_qualified}",
                 )
             )
@@ -514,27 +534,43 @@ def audit_workspace(client, workspace: str) -> list[dict[str, str]]:
                 claims.setdefault(data["location"], []).append(dataset_path)
             qualified = f"{workspace}.{collection_ref.id}.{dataset_ref.id}"
             trigger_edges.setdefault(qualified, [])
-            for doc in dataset_ref.collection(TRIGGERS_SUBCOLLECTION).stream():
-                trigger = doc.to_dict() or {}
-                finding = _check_trigger(client, workspace, dataset_path, trigger)
-                if finding:
-                    findings.append(finding)
-                finding = _check_trigger_owner(dataset_path, trigger)
-                if finding:
-                    findings.append(finding)
-                if trigger.get("kind") == MV_REFRESH_TRIGGER_KIND:
-                    target = _split_target(trigger.get("target-view") or "", workspace)
-                    if target is not None:
-                        trigger_edges[qualified].append(".".join(target))
-            if data.get("dataset-type") == MATERIALIZED_VIEW_TYPE:
-                findings.extend(
-                    _check_mv_sources(client, workspace, collection_ref.id, dataset_ref.id, data)
+            findings.extend(
+                _check_table_triggers(
+                    client, workspace, dataset_path, dataset_ref, trigger_edges[qualified]
                 )
+            )
+            if data.get("dataset-type") == MATERIALIZED_VIEW_TYPE:
+                findings.extend(_check_mv_sources(client, workspace, dataset_path, qualified, data))
             findings.extend(
                 _check_provenance(
                     client, workspace, collection_ref.id, dataset_ref.id, dataset_ref, data
                 )
             )
+        # The same for tables in the catalog the workspace is bound to. Whether the table
+        # itself is still there is that catalog's to say, and is not asked.
+        for record_ref in collection_ref.collection(EXTERNAL_TABLES_SUBCOLLECTION).list_documents():
+            record_path = (
+                f"{workspace}/{collection_ref.id}/{EXTERNAL_TABLES_SUBCOLLECTION}/{record_ref.id}"
+            )
+            snapshot = record_ref.get()
+            if not snapshot.exists:
+                findings.append(
+                    _finding(
+                        "ghost-dataset",
+                        record_path,
+                        "no document; kept addressable by subcollection(s): "
+                        + (", ".join(_leftover_subcollections(record_ref)) or "unknown"),
+                    )
+                )
+                continue
+            data = snapshot.to_dict() or {}
+            qualified = f"{workspace}.{collection_ref.id}.{record_ref.id}"
+            edges = trigger_edges.setdefault(qualified, [])
+            findings.extend(
+                _check_table_triggers(client, workspace, record_path, record_ref, edges)
+            )
+            if data.get("dataset-type") == MATERIALIZED_VIEW_TYPE:
+                findings.extend(_check_mv_sources(client, workspace, record_path, qualified, data))
         # Task-held triggers: the schedule or signal that fires each task. Walked
         # with `list_documents()` for the same reason datasets are - a dropped
         # task whose trigger survived is a ghost only that read can see.

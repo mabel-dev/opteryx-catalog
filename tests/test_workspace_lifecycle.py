@@ -656,6 +656,7 @@ def test_unlock_workspace_requires_author():
 def _catalog_with_dataset(locked=False):
     catalog = object.__new__(OpteryxCatalog)
     catalog.workspace = "ws"
+    catalog._external_tables = False
     log = []
     data = {"location": "gs://bucket/ws/coll/tbl"}
     if locked:

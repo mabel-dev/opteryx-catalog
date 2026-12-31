@@ -781,6 +781,7 @@ def test_integrity_sees_task_held_triggers():
     for coll in (
         [client.collection("ws")]
         + [ref.collection("datasets") for ref in client.collection("ws")._docs.values()]
+        + [ref.collection("external-tables") for ref in client.collection("ws")._docs.values()]
         + [ref.collection("tasks") for ref in client.collection("ws")._docs.values()]
     ):
         coll.list_documents = lambda c=coll: _list_documents(c)

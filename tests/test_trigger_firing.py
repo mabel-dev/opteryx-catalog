@@ -18,6 +18,7 @@ import pytest
 from opteryx_catalog import trigger_firing
 from opteryx_catalog.catalog.dataset import SimpleDataset
 from opteryx_catalog.catalog.metadata import Snapshot
+from opteryx_catalog.catalog.metastore import TableVersion
 from opteryx_catalog.exceptions import MaterializedViewError
 from opteryx_catalog.trigger_firing import fire_triggers
 
@@ -407,7 +408,7 @@ def _task_trigger(name="task__mart__rollup", target="mart.rollup", interval=None
 
 def _task_catalog(trigger, last_window_to=None, head=500):
     catalog = _catalog_stub(triggers=[trigger])
-    catalog.head_snapshot_id.return_value = head
+    catalog.head_version.return_value = head and TableVersion(head, head)
     task = {
         "identifier": "ws.mart.rollup",
         "sql": "INSERT INTO ws.mart.out SELECT * FROM ws.src.a "
@@ -422,7 +423,7 @@ def _task_catalog(trigger, last_window_to=None, head=500):
 
 def test_manual_refresh_fires_as_the_trigger_with_the_caller_recorded():
     catalog = _catalog_stub(triggers=[_refresh_trigger()])
-    catalog.head_snapshot_id.return_value = 777
+    catalog.head_version.return_value = TableVersion(777, 777)
 
     with patch.object(
         trigger_firing, "_submit_refresh_job", return_value=("exec-9", "enqueued")
@@ -447,7 +448,7 @@ def test_manual_fire_ignores_the_minimum_interval():
     trigger = _refresh_trigger()
     trigger["minimum-interval-seconds"] = 3600
     catalog = _catalog_stub(triggers=[trigger])
-    catalog.head_snapshot_id.return_value = 777
+    catalog.head_version.return_value = TableVersion(777, 777)
 
     with patch.object(trigger_firing, "_submit_refresh_job", return_value=("exec-9", "enqueued")):
         result = trigger_firing.fire_trigger(catalog, "src.a", "refresh__mart__daily", "bob")
@@ -481,7 +482,7 @@ def test_manual_refresh_of_a_suspended_view_says_so():
     mv = dict(_catalog_stub().get_materialized_view.return_value)
     mv["suspended-at-ms"] = 1
     catalog = _catalog_stub(triggers=[_refresh_trigger()], mv=mv)
-    catalog.head_snapshot_id.return_value = 777
+    catalog.head_version.return_value = TableVersion(777, 777)
 
     with patch.object(trigger_firing, "_submit_refresh_job") as submit:
         result = trigger_firing.fire_trigger(catalog, "src.a", "refresh__mart__daily", "bob")
@@ -562,7 +563,7 @@ def test_manual_fire_refuses_a_non_commit_trigger():
 
 def test_manual_fire_failure_is_returned_not_raised():
     catalog = _catalog_stub(triggers=[_refresh_trigger(runs_as=None)])
-    catalog.head_snapshot_id.return_value = 777
+    catalog.head_version.return_value = TableVersion(777, 777)
 
     with (
         patch.object(trigger_firing, "_alert"),

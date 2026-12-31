@@ -45,6 +45,7 @@ from .catalog.metadata import provenance_document_fields
 from .catalog.metadata import provenance_fields_from_document
 from .catalog.metadata import snapshot_is_tombstoned
 from .catalog.metastore import Metastore
+from .catalog.metastore import TableVersion
 from .catalog.orphan_quarantine import MAINTENANCE_SUBCOLLECTION
 from .catalog.ownership import is_own_path
 from .catalog.view import View as CatalogView
@@ -127,6 +128,48 @@ _RESERVATION_LOCK = threading.Lock()
 # dataset document on every call and must not pay for opt-in state. The commit
 # path reads this subcollection to decide what to fire.
 TRIGGERS_SUBCOLLECTION = "triggers"
+
+# What an externally-bound workspace records ABOUT a table that lives in the bound
+# catalog: its triggers and, for a materialized view, its registration. Kept apart from
+# the `datasets` subcollection, whose documents in such a workspace are a projection of
+# the bound catalog's listing (stub_projection) that every refresh rewrites and deletes.
+EXTERNAL_TABLES_SUBCOLLECTION = "external-tables"
+
+# How many fired windows a task remembers the order of (`note_task_window`). A window is
+# forgotten when a run consumes it or a later one, so this many failures in a row is what
+# it takes to lose one.
+TASK_WINDOWS_KEPT = 200
+
+
+TASK_WINDOWS_FIELD = "fired-windows"
+
+
+def _version_fields(name: str, version: TableVersion, id_field: str | None = None) -> dict:
+    return {
+        id_field or f"{name}-snapshot-id": version.snapshot_id,
+        f"{name}-order": version.order,
+        f"{name}-sequence": version.sequence,
+    }
+
+
+def _stored_version(data: dict, name: str, id_field: str | None = None) -> TableVersion | None:
+    """The version `_version_fields` stored, or None if none was."""
+    snapshot_id = data.get(id_field or f"{name}-snapshot-id")
+    order = data.get(f"{name}-order")
+    if snapshot_id is None or order is None:
+        return None
+    return TableVersion(int(snapshot_id), int(order), data.get(f"{name}-sequence"))
+
+
+def _carried_window(data: dict) -> dict:
+    """The window fields a task over a bound catalog's table has, carried across a
+    redefinition with `last-window-to`; none for any other task."""
+    return {
+        field: data[field]
+        for field in ("last-window-to-order", "last-window-to-sequence", TASK_WINDOWS_FIELD)
+        if data.get(field) is not None
+    }
+
 
 # Identities the platform runs itself as. They may not be pinned as a trigger's
 # `runs-as` - a materialized view's refresh triggers included: nothing bills
@@ -1282,6 +1325,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             logger.debug("Workspace properties for %s unreadable (%s)", workspace, exc)
             props_doc = None
 
+        self._note_binding(props_doc)
+
         if props_doc is not None and not props_doc.exists:
             if not create_if_missing:
                 raise WorkspaceNotFound(f"Workspace does not exist: {workspace}")
@@ -1335,6 +1380,45 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
     def _dataset_doc_ref(self, collection: str, dataset_name: str):
         return self._datasets_collection(collection).document(dataset_name)
+
+    def _note_binding(self, props_doc) -> None:
+        """Remember whether `$properties`, just read, binds the workspace to another catalog.
+        Noted on every read of it, so a long-lived handle follows a change of binding."""
+        if props_doc is None:
+            self._external_tables = None
+            return
+        data = (props_doc.to_dict() or {}) if props_doc.exists else {}
+        self._external_tables = bool(data.get("catalog"))
+
+    @property
+    def tables_are_external(self) -> bool:
+        """Whether this workspace's tables live in the catalog it is bound to. The catalog
+        entry then still holds the workspace's views, graphs, tasks and triggers."""
+        if getattr(self, "_external_tables", None) is None:
+            self.get_workspace_properties()
+        return bool(self._external_tables)
+
+    def _external_tables_collection(self, collection: str):
+        return self._collection_ref(collection).collection(EXTERNAL_TABLES_SUBCOLLECTION)
+
+    def _table_record_ref(self, collection: str, name: str):
+        """The document a table's triggers and materialized-view registration hang off: its
+        dataset document, or for a table in the bound catalog its `external-tables` one."""
+        if self.tables_are_external:
+            return self._external_tables_collection(collection).document(name)
+        return self._dataset_doc_ref(collection, name)
+
+    def _table_record_exists(self, collection: str, name: str) -> bool:
+        """Whether there is a table to hang a record off, creating the record of an external
+        one. Only the bound catalog knows if that table exists, and this handle cannot ask
+        it: the engine has, before it calls."""
+        reference = self._table_record_ref(collection, name)
+        if reference.get().exists:
+            return True
+        if not self.tables_are_external:
+            return False
+        reference.set({"workspace": self.workspace, "collection": collection, "name": name})
+        return True
 
     def _snapshots_collection(self, collection: str, dataset_name: str):
         return self._dataset_doc_ref(collection, dataset_name).collection("snapshots")
@@ -3263,6 +3347,19 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         for collection_doc in list(self._catalog_ref.list_documents()):
             if collection_doc.id.startswith("$"):
                 continue
+            collection = collection_doc.id
+            # What this catalog does own in a bound workspace. Tasks first: the clock finds
+            # a schedule by its own document, so one left behind keeps firing.
+            for task in list(self.list_tasks(collection)):
+                self.drop_task((collection, task), author=author)
+            for graph in list(self.list_property_graphs(collection)):
+                self.drop_property_graph((collection, graph), author=author)
+            for view in list(self.list_views(collection)):
+                self.drop_view((collection, view), author=author)
+            for record in list(self._external_tables_collection(collection).stream()):
+                self._delete_external_record(
+                    self._external_tables_collection(collection).document(record.id)
+                )
             self._delete_subcollection(collection_doc.collection("datasets"))
             collection_doc.delete()
 
@@ -3406,6 +3503,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         out that it is deleted.
         """
         doc = self._catalog_ref.document("$properties").get()
+        self._note_binding(doc)
         if not doc.exists:
             return {}
         return doc.to_dict() or {}
@@ -4539,6 +4637,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 # compare them - skipping a superseded run and widening over the
                 # gap a failed predecessor left.
                 "last-window-to": data.get("last-window-to"),
+                **_carried_window(data),
                 # WHICH trigger fires this task, `{source, name}`, or None. The
                 # reverse of the edge Firestore stores - a trigger lives under
                 # the dataset that fires it - and what `create_trigger` reads to
@@ -4644,6 +4743,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 "last-fired-at-ms": data.get("last-fired-at-ms"),
                 "last-fired-status": data.get("last-fired-status"),
                 "last-window-to": data.get("last-window-to"),
+                **_carried_window(data),
                 "trigger": data.get("trigger"),
             }
         )
@@ -4713,6 +4813,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             "last-fired-at-ms": data.get("last-fired-at-ms"),
             "last-fired-status": data.get("last-fired-status"),
             "last-window-to": data.get("last-window-to"),
+            "last-window-to-order": data.get("last-window-to-order"),
+            "last-window-to-sequence": data.get("last-window-to-sequence"),
             # The one trigger that fires this task, `{source, name}`, or None for
             # a manual-only task. See `create_trigger` for why there is at most
             # one.
@@ -4780,7 +4882,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         if task_ref.get().exists:
             return task_ref, LISTENER_KIND_TASK, collection, name
 
-        dataset_ref = self._dataset_doc_ref(collection, name)
+        dataset_ref = self._table_record_ref(collection, name)
         dataset = dataset_ref.get()
         if dataset.exists and (dataset.to_dict() or {}).get("dataset-type") == (
             MATERIALIZED_VIEW_TYPE
@@ -4959,9 +5061,81 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             "last-fired-at-ms": int(time.time() * 1000),
             "last-fired-status": status,
         }
+        task_ref = self._task_doc_ref(collection, task_name)
+        if window_to is not None and self.tables_are_external:
+            self._consume_task_window(task_ref, window_to, update)
+            return
         if window_to is not None:
             update["last-window-to"] = window_to
-        self._task_doc_ref(collection, task_name).update(update)
+        task_ref.update(update)
+
+    def note_task_window(self, identifier: str | tuple, version: TableVersion) -> None:
+        """Remember the order of the version a run is about to be sent to consume to.
+
+        The worker that later reports the run knows only the snapshot id in its statement,
+        and an Iceberg id says nothing about which version is later. Noted BEFORE the run is
+        submitted, so that the report cannot get here first.
+        """
+        collection, task_name = self._task_parts(identifier)
+        task_ref = self._task_doc_ref(collection, task_name)
+
+        @firestore.transactional
+        def _note(transaction) -> None:
+            doc = task_ref.get(transaction=transaction)
+            if not doc.exists:
+                return
+            windows = dict((doc.to_dict() or {}).get(TASK_WINDOWS_FIELD) or {})
+            windows.pop(str(version.snapshot_id), None)
+            windows[str(version.snapshot_id)] = {
+                "order": version.order,
+                "sequence": version.sequence,
+                "noted-at-ms": int(time.time() * 1000),
+            }
+            newest = sorted(windows.items(), key=lambda item: item[1]["noted-at-ms"])
+            transaction.update(task_ref, {TASK_WINDOWS_FIELD: dict(newest[-TASK_WINDOWS_KEPT:])})
+
+        _note(self.firestore_client.transaction())
+
+    def _consume_task_window(self, task_ref, window_to: int, update: dict) -> None:
+        """Stamp a successful run over a table in a bound catalog.
+
+        The window moves forward only: two runs can finish in the other order, and the
+        earlier one finishing last must not hand the later one's rows out again. A window
+        whose order was not kept does not move it, so its rows are read again rather than
+        assumed done."""
+
+        @firestore.transactional
+        def _stamp(transaction) -> None:
+            data = task_ref.get(transaction=transaction).to_dict() or {}
+            windows = dict(data.get(TASK_WINDOWS_FIELD) or {})
+            noted = windows.get(str(window_to))
+            stamped = dict(update)
+            if noted is None:
+                logger.warning(
+                    "%s consumed version %s, whose order is not on record; its window was "
+                    "not moved",
+                    task_ref.id,
+                    window_to,
+                )
+            else:
+                consumed = TableVersion(window_to, noted["order"], noted["sequence"])
+                last = _stored_version(data, "last-window-to", id_field="last-window-to")
+                if (
+                    last is None
+                    or last.sequence != consumed.sequence
+                    or last.order < consumed.order
+                ):
+                    stamped |= _version_fields(
+                        "last-window-to", consumed, id_field="last-window-to"
+                    )
+                stamped[TASK_WINDOWS_FIELD] = {
+                    snapshot: window
+                    for snapshot, window in windows.items()
+                    if window["sequence"] == consumed.sequence and window["order"] > consumed.order
+                }
+            transaction.update(task_ref, stamped)
+
+        _stamp(self.firestore_client.transaction())
 
     def view_exists(
         self, identifier_or_collection: str | tuple, view_name: str | None = None
@@ -4998,7 +5172,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
     # ------------------------------------------------------------------
 
     def _triggers_collection(self, collection: str, dataset_name: str):
-        return self._dataset_doc_ref(collection, dataset_name).collection(TRIGGERS_SUBCOLLECTION)
+        return self._table_record_ref(collection, dataset_name).collection(TRIGGERS_SUBCOLLECTION)
 
     def _trigger_holder(self, identifier: str | tuple, holder_kind: str = DATASET_HOLDER):
         """`(collection, leaf, triggers subcollection)` for whatever holds triggers.
@@ -5031,20 +5205,147 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             return f"{self.workspace}.{collection}.{leaf}"
         return self._qualify(identifier)
 
-    def head_snapshot_id(self, dataset_identifier: str) -> int | None:
-        """The dataset's current snapshot id, or None for one nothing has landed in.
+    def head_version(self, dataset_identifier: str) -> TableVersion | None:
+        """The dataset's current version, or None for one nothing has landed in.
 
         The firing path binds a schedule- or signal-fired run's window from
         this - the head at fire time against the task's `last-window-to` - so
         it reads the head pointer and nothing else: no manifest, no schema, no
         snapshot document, because a tick on a quiet dataset must cost one read.
+
+        For a table in a bound catalog it is the head as of the last commit made through
+        Opteryx (`external_table_committed`): the clock has no access to that catalog.
         """
         collection, dataset_name = self._local_parts(dataset_identifier)
-        doc = self._dataset_doc_ref(collection, dataset_name).get()
+        doc = self._table_record_ref(collection, dataset_name).get()
         if not doc.exists:
             raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
-        head = (doc.to_dict() or {}).get("current-snapshot-id")
-        return None if head is None else int(head)
+        data = doc.to_dict() or {}
+        if self.tables_are_external:
+            return _stored_version(data, "head")
+        head = data.get("current-snapshot-id")
+        return None if head is None else TableVersion(int(head), int(head))
+
+    # ------------------------------------------------------------------
+    # Tables in the catalog a workspace is bound to
+    # ------------------------------------------------------------------
+
+    def external_table_committed(
+        self,
+        identifier: str,
+        version: TableVersion,
+        parent: TableVersion | None = None,
+        author: str | None = None,
+        user_created: bool = True,
+    ) -> None:
+        """Opteryx committed `version` to a table in the bound catalog: fire its triggers.
+
+        The counterpart of `Dataset._after_commit` for a table whose commits do not land
+        here, on the same terms: `user_created` False is housekeeping (OPTIMIZE), which
+        moves the head and fires nothing, and nothing here is raised, because the commit
+        has landed. A table with no record has no trigger, and costs the one read.
+
+        ONLY commits made through Opteryx arrive here. One made by another engine fires
+        nothing: seeing it would mean polling a catalog that is not ours.
+        """
+        try:
+            collection, name = self._local_parts(identifier)
+            reference = self._table_record_ref(collection, name)
+            if not reference.get().exists:
+                return
+            self._note_external_head(reference, version)
+            if user_created:
+                from .trigger_firing import fire_triggers
+
+                fire_triggers(
+                    self,
+                    f"{collection}.{name}",
+                    author=author,
+                    snapshot_id=version.snapshot_id,
+                    parent_snapshot_id=None if parent is None else parent.snapshot_id,
+                    version=version,
+                    parent=parent,
+                )
+        except Exception as exc:  # noqa: BLE001 - the commit already landed
+            _alert(
+                exc,
+                note="trigger firing failed after a commit to a bound catalog",
+                fingerprint=("after-external-commit", self.workspace, identifier),
+                context={"dataset": identifier},
+            )
+
+    def note_external_head(self, identifier: str, version: TableVersion | None) -> None:
+        """Record the current version of a table a schedule or signal is windowed over, as
+        its trigger is made: until Opteryx next commits to it, nothing else would."""
+        collection, name = self._local_parts(identifier)
+        if self._table_record_exists(collection, name) and version is not None:
+            self._note_external_head(self._table_record_ref(collection, name), version)
+
+    def _note_external_head(self, reference, version: TableVersion) -> None:
+        """Move the recorded head to `version`, unless a later commit has been there first:
+        two commits land in one order and may report in the other."""
+
+        @firestore.transactional
+        def _move(transaction) -> None:
+            doc = reference.get(transaction=transaction)
+            if not doc.exists:
+                return  # dropped since
+            head = _stored_version(doc.to_dict() or {}, "head")
+            if head and head.sequence == version.sequence and head.order >= version.order:
+                return
+            transaction.update(reference, _version_fields("head", version))
+
+        _move(self.firestore_client.transaction())
+
+    def refuse_drop_of_external_table(self, identifier: str) -> None:
+        """Raise if a materialized view reads the table, as `drop_dataset` does. Asked
+        before the bound catalog is told to drop it."""
+        collection, name = self._local_parts(identifier)
+        relative = f"{collection}.{name}"
+        self._refuse_drop_if_read(relative, self._materialized_views_reading(relative))
+
+    def external_table_dropped(self, identifier: str, author: str) -> None:
+        """The bound catalog dropped the table: its triggers, and its registration if it
+        was a materialized view, go with it. A table made under the name later is another
+        table, and must not find them waiting."""
+        if not author:
+            raise ValueError("author must be provided when dropping a dataset")
+        collection, name = self._local_parts(identifier)
+        reference = self._table_record_ref(collection, name)
+        doc = reference.get()
+        if not doc.exists:
+            return
+        data = doc.to_dict() or {}
+        if data.get("dataset-type") == MATERIALIZED_VIEW_TYPE:
+            trigger_name = self._mv_trigger_name(f"{self.workspace}.{collection}.{name}")
+            for source in data.get("source-tables") or []:
+                self.drop_trigger(source, trigger_name, author=author, missing_ok=True)
+        for trigger in self.list_triggers(f"{collection}.{name}"):
+            self.drop_trigger(
+                f"{collection}.{name}", trigger["name"], author=author, missing_ok=True
+            )
+        self._delete_external_record(reference)
+
+    def _delete_external_record(self, reference) -> None:
+        for subcollection in (TRIGGERS_SUBCOLLECTION, "statement", LISTENERS_SUBCOLLECTION):
+            self._delete_subcollection(reference.collection(subcollection))
+        reference.delete()
+
+    def list_trigger_holders(self, collection: str) -> list[str]:
+        """The tables in `collection` that may carry triggers."""
+        if self.tables_are_external:
+            return [doc.id for doc in self._external_tables_collection(collection).stream()]
+        return list(self.list_datasets(collection))
+
+    def collection_holds_definitions(self, collection: str) -> bool:
+        """Whether a collection still holds a view, property graph or task. Asked before a
+        bound catalog drops the namespace of that name, which it knows nothing about."""
+        holders = (
+            self._views_collection,
+            self._property_graphs_collection,
+            self._tasks_collection,
+        )
+        return any(any(True for _ in holder(collection).stream()) for holder in holders)
 
     def _assert_task_windowless(self, task_identifier: str, event_kind: str) -> None:
         """Refuse to arm a sourceless clock or signal on a statement that consumes a window.
@@ -5449,7 +5750,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         _assert_can_own(author, f"trigger {name} on {dataset_identifier}", workspace=self.workspace)
         collection, dataset_name, triggers = self._trigger_holder(dataset_identifier, holder_kind)
         if holder_kind == DATASET_HOLDER:
-            if not self._dataset_doc_ref(collection, dataset_name).get().exists:
+            if not self._table_record_exists(collection, dataset_name):
                 raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
         elif not self._task_doc_ref(collection, dataset_name).get().exists:
             # Unlike a commit trigger's TARGET task, which may be registered
@@ -5483,7 +5784,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 # source could never be read - and the run's own read of it is
                 # the engine's to judge, as `runs-as`, when the job binds.
                 window_collection, window_dataset = self._local_parts(window_source)
-                if not self._dataset_doc_ref(window_collection, window_dataset).get().exists:
+                if not self._table_record_exists(window_collection, window_dataset):
                     raise DatasetNotFound(
                         f"window source not found: {window_collection}.{window_dataset}"
                     )
@@ -5683,7 +5984,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         # `list_documents()`. Re-checking after the write turns that
         # interleaving into a clean failure instead of an orphan.
         holder_ref = (
-            self._dataset_doc_ref(collection, dataset_name)
+            self._table_record_ref(collection, dataset_name)
             if holder_kind == DATASET_HOLDER
             else self._task_doc_ref(collection, dataset_name)
         )
@@ -8012,7 +8313,9 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         ever added, and the transaction re-checks that it is still newer than the record.
         Returns the `Decision`; otherwise nothing is written unless it is granted.
         """
-        from .auto_compaction import compaction_from_history, decide, needs_history
+        from .auto_compaction import compaction_from_history
+        from .auto_compaction import decide
+        from .auto_compaction import needs_history
 
         collection, dataset_name = self._local_parts(dataset_identifier)
         ref = self._auto_compaction_ref(collection, dataset_name)
@@ -8485,7 +8788,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 # the same check on that side would refuse.
                 continue
             coll, name = self._local_parts(current)
-            doc = self._dataset_doc_ref(coll, name).get()
+            doc = self._table_record_ref(coll, name).get()
             if not doc.exists:
                 continue
             data = doc.to_dict() or {}
@@ -8558,13 +8861,13 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         identifier = self._qualify(identifier)
         collection, dataset_name = self._local_parts(identifier)
-        doc_ref = self._dataset_doc_ref(collection, dataset_name)
-        doc = doc_ref.get()
-        if not doc.exists:
+        doc_ref = self._table_record_ref(collection, dataset_name)
+        if not self._table_record_exists(collection, dataset_name):
             raise DatasetNotFound(
                 f"Materialized view backing table not found: {identifier} "
                 "(the CTAS creates it before registration)"
             )
+        doc = doc_ref.get()
         data = doc.to_dict() or {}
         already_mv = data.get("dataset-type") == MATERIALIZED_VIEW_TYPE
         if already_mv and not update_if_exists:
@@ -8591,7 +8894,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self.enforce_materialized_view_egress(identifier, relative_sources, "create")
         for relative in relative_sources:
             src_coll, src_name = self._local_parts(relative)
-            if not self._dataset_doc_ref(src_coll, src_name).get().exists:
+            if not self._table_record_exists(src_coll, src_name):
                 raise DatasetNotFound(f"Source dataset not found: {relative}")
         self._assert_no_materialized_view_cycle(identifier, relative_sources)
 
@@ -8695,7 +8998,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         """
         identifier = self._qualify(identifier)
         collection, dataset_name = self._local_parts(identifier)
-        doc_ref = self._dataset_doc_ref(collection, dataset_name)
+        doc_ref = self._table_record_ref(collection, dataset_name)
         doc = doc_ref.get()
         if not doc.exists:
             raise DatasetNotFound(f"Dataset not found: {identifier}")
@@ -8748,7 +9051,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         stamp must not destroy.
         """
         collection, dataset_name = self._local_parts(identifier)
-        self._dataset_doc_ref(collection, dataset_name).update(
+        self._table_record_ref(collection, dataset_name).update(
             {"last-read-at-ms": int(time.time() * 1000)}
         )
 
@@ -8766,7 +9069,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         would erase the answer to "did the last refresh WORK".
         """
         collection, dataset_name = self._local_parts(identifier)
-        self._dataset_doc_ref(collection, dataset_name).update(
+        self._table_record_ref(collection, dataset_name).update(
             {"last-refresh-skipped-at-ms": int(time.time() * 1000)}
         )
 
@@ -8797,7 +9100,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         identifier = self._qualify(identifier)
         collection, dataset_name = self._local_parts(identifier)
-        doc_ref = self._dataset_doc_ref(collection, dataset_name)
+        doc_ref = self._table_record_ref(collection, dataset_name)
         doc = doc_ref.get()
         if not doc.exists:
             raise DatasetNotFound(f"Dataset not found: {identifier}")
@@ -8867,7 +9170,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         identifier = self._qualify(identifier)
         collection, dataset_name = self._local_parts(identifier)
-        doc_ref = self._dataset_doc_ref(collection, dataset_name)
+        doc_ref = self._table_record_ref(collection, dataset_name)
         doc = doc_ref.get()
         if not doc.exists:
             raise DatasetNotFound(f"Dataset not found: {identifier}")
@@ -8930,7 +9233,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         already full-collection streams everywhere else in this catalog.
         """
         results = []
-        for doc in self._datasets_collection(collection).stream():
+        holder = (
+            self._external_tables_collection
+            if self.tables_are_external
+            else self._datasets_collection
+        )
+        for doc in holder(collection).stream():
             if (doc.to_dict() or {}).get("dataset-type") == MATERIALIZED_VIEW_TYPE:
                 results.append(doc.id)
         return results
@@ -8950,7 +9258,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             raise ValueError("author must be provided when dropping a materialized view")
         identifier = self._qualify(identifier)
         collection, dataset_name = self._local_parts(identifier)
-        doc = self._dataset_doc_ref(collection, dataset_name).get()
+        doc = self._table_record_ref(collection, dataset_name).get()
         if not doc.exists:
             return
         data = doc.to_dict() or {}
@@ -8969,6 +9277,11 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             resource=dataset_name,
             author=author,
         )
+
+        if self.tables_are_external:
+            # The rows were the bound catalog's to drop, and the engine has had it do so.
+            self.external_table_dropped(identifier, author=author)
+            return
 
         # `drop_dataset` is part of the general dataset API and takes the
         # relative form; only the materialized-view and trigger records are
@@ -8990,7 +9303,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         raised never reaches the stamp), which is why both callers exist.
         """
         collection, dataset_name = self._local_parts(identifier)
-        self._dataset_doc_ref(collection, dataset_name).update(
+        self._table_record_ref(collection, dataset_name).update(
             {
                 "last-refreshed-at-ms": int(time.time() * 1000),
                 "last-refresh-status": status,
@@ -10124,9 +10437,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 None,
             )
             head_ref = (
-                self._snapshots_collection(collection, dataset_name).document(
-                    str(head.snapshot_id)
-                )
+                self._snapshots_collection(collection, dataset_name).document(str(head.snapshot_id))
                 if head is not None and head.snapshot_id != expected_current_snapshot_id
                 else None
             )

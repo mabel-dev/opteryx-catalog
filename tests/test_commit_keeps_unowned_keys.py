@@ -115,6 +115,7 @@ def _catalog(document):
     dataset_ref = _DocRef(data=document)
     catalog = object.__new__(OpteryxCatalog)
     catalog.workspace = "ws"
+    catalog._external_tables = False
     catalog._dataset_doc_ref = lambda c, n: dataset_ref
     catalog.firestore_client = types.SimpleNamespace(transaction=_SetTransaction)
     catalog._snapshots_collection = lambda c, n: _Collection()

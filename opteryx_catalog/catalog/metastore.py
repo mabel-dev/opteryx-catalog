@@ -2,6 +2,22 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from typing import Any
+from typing import NamedTuple
+
+
+class TableVersion(NamedTuple):
+    """One version of a dataset, and where it falls among that dataset's versions.
+
+    `order` is what says which of two versions is later, and only between versions of the
+    same `sequence`. A dataset stored here numbers its snapshots by the millisecond, so a
+    snapshot id is its own order. An Iceberg snapshot id is random: its order is the
+    snapshot's sequence number and its sequence is the table's UUID, because a table
+    dropped and created again under the same name starts counting afresh.
+    """
+
+    snapshot_id: int
+    order: int
+    sequence: str | None = None
 
 
 class Metastore:

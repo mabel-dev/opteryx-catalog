@@ -57,6 +57,7 @@ from typing import Any
 
 from .alerts import report as _alert
 from .audit import write_audit_record
+from .catalog.metastore import TableVersion
 from .exceptions import EgressRestricted
 from .exceptions import MaterializedViewError
 from .exceptions import MaterializedViewOwnerMissing
@@ -648,6 +649,8 @@ def _fire_task(
     parent_snapshot_id: Any | None,
     *,
     holder_kind: str = DATASET_HOLDER,
+    version: TableVersion | None = None,
+    parent: TableVersion | None = None,
 ) -> tuple[str, str | None]:
     """Enqueue one task run. Returns `(status, execution_id)`.
 
@@ -682,6 +685,9 @@ def _fire_task(
     starts beyond where the last success ended is widened back to it. Both
     comparisons are within ONE dataset's version sequence, which is what the
     one-trigger rule guarantees and what makes them mean anything.
+
+    `version` and `parent` are the commit's two snapshots with their order, given for a
+    table in a bound catalog, whose snapshot ids have none (`TableVersion`).
     """
     target_task = trigger["target-task"]
     name = trigger["name"]
@@ -714,6 +720,8 @@ def _fire_task(
     last_window_to = task.get("last-window-to")
     if last_window_to is not None:
         last_window_to = int(last_window_to)
+    last_order = task.get("last-window-to-order")
+    last_order = last_window_to if last_order is None else int(last_order)
 
     def _superseded(detail: str) -> tuple[str, None]:
         # Recorded on the task rather than dropped silently, so "nothing
@@ -748,6 +756,9 @@ def _fire_task(
             NO_PARENT_VERSION_FLOOR if parent_snapshot_id is None else int(parent_snapshot_id)
         )
         current_version = int(snapshot_id)
+        if version is None:
+            version = TableVersion(current_version, current_version)
+        parent_order = parent_version if parent is None else parent.order
         window_source = _qualified_source(catalog, dataset_identifier)
     else:
         window_source = trigger.get("window-source")
@@ -763,12 +774,14 @@ def _fire_task(
                 )
             parent_version = current_version = None
         else:
-            head = catalog.head_snapshot_id(window_source)
-            if head is None:
+            version = catalog.head_version(window_source)
+            if version is None:
                 current_version = None
                 return _superseded(f"{window_source} has no snapshot; nothing to consume")
-            current_version = int(head)
-            parent_version = NO_PARENT_VERSION_FLOOR if last_window_to is None else last_window_to
+            current_version = version.snapshot_id
+            # The floor, which the guard below replaces with the last window's end.
+            parent_version = NO_PARENT_VERSION_FLOOR
+            parent_order = None
 
     # THE WINDOW GUARD. `last-window-to` is the `current_version` the last
     # SUCCESSFUL run consumed to. It is usable as a guard - rather than the
@@ -778,8 +791,16 @@ def _fire_task(
     # sequence. With two sources they were interleaved ids from two incomparable
     # ones, and either comparison below would have been a coin toss - skipping
     # every fire from whichever dataset's ids ran lower, forever and silently.
-    if current_version is not None and last_window_to is not None:
-        if current_version <= last_window_to:
+    #
+    # Compared by ORDER, which for a dataset stored here is the snapshot id itself. A
+    # window over another `sequence` - a table dropped and made again, or a trigger moved
+    # to another table - says nothing about this one.
+    if (
+        current_version is not None
+        and last_window_to is not None
+        and task.get("last-window-to-sequence") == version.sequence
+    ):
+        if version.order <= last_order:
             # SUPERSEDED: a run has already consumed through this version.
             # Reached by a commit fire that queued behind a later one and
             # outlived the dedup window, or by a tick on a dataset nothing has
@@ -794,7 +815,8 @@ def _fire_task(
         # them behind for good. Because `mark_task_fired` stamps only on
         # SUCCESS, the gap stays visible - and keeps widening the next
         # window - until a run actually covers it.
-        parent_version = min(parent_version, last_window_to)
+        if parent_order is None or last_order < parent_order:
+            parent_version = last_window_to
 
     # The egress gate, on the same terms as a refresh: before the job document,
     # so a blocked run leaves nothing for a worker to pick up, and re-checked
@@ -824,6 +846,8 @@ def _fire_task(
         if holder_kind == DATASET_HOLDER
         else trigger.get("holder") or f"{getattr(catalog, 'workspace', '')}.{dataset_identifier}"
     )
+    if current_version is not None and version.sequence is not None:
+        catalog.note_task_window(target_task, version)
     execution_id, outcome = _submit_task_job(
         catalog,
         sql_text=sql_text,
@@ -1084,6 +1108,8 @@ def fire_triggers(
     author: str | None,
     snapshot_id: Any | None = None,
     parent_snapshot_id: Any | None = None,
+    version: TableVersion | None = None,
+    parent: TableVersion | None = None,
 ) -> None:
     """Fire every trigger on a dataset that just took a user commit.
 
@@ -1120,7 +1146,14 @@ def fire_triggers(
         elif kind == TASK_TRIGGER_KIND:
             target_view = trigger.get("target-task")
             fire = lambda trigger=trigger: _fire_task(
-                catalog, dataset_identifier, trigger, author, snapshot_id, parent_snapshot_id
+                catalog,
+                dataset_identifier,
+                trigger,
+                author,
+                snapshot_id,
+                parent_snapshot_id,
+                version=version,
+                parent=parent,
             )
             note = "task NOT enqueued - its output is going stale"
         else:
@@ -1147,6 +1180,18 @@ def fire_triggers(
 # a commit, without one. dispatch.opteryx calls this after checking the caller
 # holds AUTOMATE on the trigger (owner); like `fire_signal`, it trusts the name
 # it is handed.
+
+
+def _last_window(task: dict, head: TableVersion) -> TableVersion | None:
+    """Where the task's last successful run ended, if that was over the same sequence of
+    versions as `head`."""
+    snapshot_id = task.get("last-window-to")
+    if snapshot_id is None or task.get("last-window-to-sequence") != head.sequence:
+        return None
+    order = task.get("last-window-to-order")
+    return TableVersion(
+        int(snapshot_id), int(snapshot_id if order is None else order), head.sequence
+    )
 
 
 def fire_trigger(catalog, dataset_identifier: str, trigger_name: str, caller: str) -> dict:
@@ -1184,7 +1229,8 @@ def fire_trigger(catalog, dataset_identifier: str, trigger_name: str, caller: st
             f"{trigger.get('event-kind')} trigger, not a commit trigger"
         )
 
-    head = catalog.head_snapshot_id(dataset_identifier)
+    version = catalog.head_version(dataset_identifier)
+    head = None if version is None else version.snapshot_id
     kind = trigger.get("kind")
     if kind == "materialized_view_refresh":
         target = trigger.get("target-view")
@@ -1208,9 +1254,16 @@ def fire_trigger(catalog, dataset_identifier: str, trigger_name: str, caller: st
         # The parent bound is the last successful run's `current_version`;
         # `_fire_task` treats None as the first-commit floor. The window guard
         # there then supersedes a head already consumed.
-        last = catalog.get_task(target).get("last-window-to")
+        last = _last_window(catalog.get_task(target), version)
         fire = lambda: _fire_task(
-            catalog, dataset_identifier, trigger, caller, head, None if last is None else int(last)
+            catalog,
+            dataset_identifier,
+            trigger,
+            caller,
+            head,
+            None if last is None else last.snapshot_id,
+            version=version,
+            parent=last,
         )
         note = "manual task run NOT enqueued"
     else:
