@@ -104,6 +104,7 @@ If the clone has delete protection on, turn that off **on `catalogs-restore` onl
 ## The drill: every three months
 
 Use a workspace we own, made for this. Never a customer's.
+`scripts/restore_drill.py` does steps 1, 2's drop, 3's drop and 4.
 
 1. Make two tables (one with deleted rows), a view and a task. Record `COUNT(*)` and a checksum of each table.
 2. Turn `deletion_protection` off on that workspace, or step 3 is refused. Drop one table and restore it from point-in-time recovery (steps 1, 3, 4, 5).
@@ -115,10 +116,11 @@ Use a workspace we own, made for this. Never a customer's.
 |---|---|---|---|---|
 | 2026-12-30 | One dropped table, 90,000 rows, 3 versions; its files had not been swept | Point-in-time copy | 9 min 52 s to copy the catalog, then 10 s | Yes |
 | 2026-12-30 | Whole workspace, 240,000 rows in 2 tables, a view, a task; its 12 files deleted | The same copy | 18 s more | Yes, every row of every version and all 17 catalog documents |
+| 2026-12-30 | The same workspace, dropped again; its 12 files deleted | Daily backup, 5 hours old | 9 min 3 s to restore the catalog, then 18 s | Yes, the same |
 
 These tables are tiny (12 files). The catalog copy is the whole catalog, so its time is real; the file step grows
-with the number of files and has not been measured on a large table. **Not yet drilled: a restore from a daily
-backup.**
+with the number of files and has not been measured on a large table. **Not yet drilled: a large table, and a backup
+more than a few hours old.**
 
 What the first drill found: the pause was written to a database nothing reads, so clean-up was not paused although
 the tool said it was. Fixed the same day; step 1 now proves it.

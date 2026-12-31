@@ -1,49 +1,41 @@
 #!/usr/bin/env python3
-"""Register the staged sample bundles as datasets in the `samples` workspace.
+"""Register locally generated sample bundles as datasets in the `samples` workspace.
 
-docs/design/FORKS_DESIGN.md S9. The bundles are already in storage - `generate_tpch_samples.py`
-put them there - and this is the step that makes them CATALOG DATASETS, which is
-what `CREATE TABLE ... CLONE` needs: a fork borrows its upstream's manifest, so
-the upstream has to have one.
+docs/design/FORKS_DESIGN.md S9. This is the step that makes the bundles CATALOG
+DATASETS, which is what `CREATE TABLE ... CLONE` needs: a fork borrows its
+upstream's manifest, so the upstream has to have one.
 
-REGISTERED IN PLACE, NOT COPIED. Each dataset's manifest names the staged files
-where they already are, under the sample root, which is outside the dataset's
-own `location`. That is safe here for exactly the reason it would not be safe
-for a user's dataset: nothing may delete a path outside its own location
-(`catalog/ownership.py`), so the staged originals cannot be reclaimed by the
-datasets that reference them, by their forks, or by any sweep. They are
-operator-managed bytes with an operator-managed lifetime.
+STORED LIKE EVERY OTHER WORKSPACE. Each file is uploaded into its dataset's own
+location, in the workspace data bucket, so the commit passes the same foreign-path
+check (`catalog/ownership.py`) as anyone's.
 
-STATISTICS ARE READ ONCE, HERE. `add_files(files=...)` downloads each file and
-decodes it to build the manifest entry. That is the cost the whole fork design
-exists to stop USERS paying: pay it once, in this job, and every fork of every
-sample afterwards is a manifest write. It is also why this script goes smallest
-first and is resumable - a scale factor that is already registered is skipped,
-so an interrupted run is re-run rather than unpicked.
+STATISTICS ARE BUILT HERE, FROM THE LOCAL BYTES, before upload. Nothing is read
+back from storage, and every fork of every sample afterwards is a manifest write.
+The script goes smallest first and is resumable: a table that already has data is
+skipped, and one an interrupted run left empty is completed.
+
+The files are `<source>/sf<label>/<table>/part-*.parquet`, the layout
+`generate_tpch_samples.py --keep` leaves in its work directory.
 
 Usage:
-    python scripts/stage_sample_workspace.py --dry-run
-    python scripts/stage_sample_workspace.py --scale 001 01
-    python scripts/stage_sample_workspace.py                 # every staged scale
+    python scripts/stage_sample_workspace.py --source /tmp/tpch_staging --dry-run
+    python scripts/stage_sample_workspace.py --source /tmp/tpch_staging --scale 001 01
+    python scripts/stage_sample_workspace.py --source /tmp/tpch_staging   # every scale
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import secrets
 import sys
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "../../opteryx-core"))
 
 WORKSPACE = "samples"
-
-# Where generate_tpch_samples.py put the bundles. A bucket of its own, separate
-# from the workspace data bucket, which is what keeps "operator-managed
-# original" and "somebody's dataset" in different places on disk as well as in
-# the design.
-SAMPLE_ROOT = "gs://opteryx/tpch"
 
 TABLES = (
     "region",
@@ -56,7 +48,7 @@ TABLES = (
     "lineitem",
 )
 
-# Staged scale-factor labels, smallest first. The label is what appears in the
+# Scale-factor labels, smallest first. The label is what appears in the
 # path and in the collection name; `sf001` is scale factor 0.01.
 SCALES = ("001", "01", "1", "5", "10", "100")
 
@@ -78,26 +70,11 @@ def _catalog():
     )
 
 
-def _staged_files(catalog, label: str, table: str) -> list[str]:
-    """The parquet files staged for one table at one scale factor."""
-    prefix = f"{SAMPLE_ROOT}/sf{label}/{table}/"
-    return sorted(p for p in catalog.io.list_files(prefix) if p.endswith(".parquet"))
-
-
-def _schema_from(catalog, path: str, table: str):
-    """The relation schema of a staged file, in the platform's type vocabulary.
-
-    Read through rugo rather than pyarrow for the reason the engine's own
-    reader did: `create_dataset` wants a RelationSchema in the platform's
-    types, and rugo is what produces one. Only the footer is needed, but
-    `FileIO.new_input` has no ranged read, so this pulls the whole file - which
-    is free here, because `add_files` is about to read it again anyway.
-    """
+def _schema_from(data: bytes, table: str):
+    """The relation schema of a parquet file, in the platform's type vocabulary."""
     from opteryx.connectors._rugo_schema import rugo_to_relation_schema
     from rugo.parquet import read_metadata_from_memoryview
 
-    with catalog.io.new_input(path).open() as handle:
-        data = handle.read()
     return rugo_to_relation_schema(
         read_metadata_from_memoryview(memoryview(data)), schema_name=table
     )
@@ -118,7 +95,7 @@ def ensure_workspace(catalog, dry_run: bool) -> None:
         "egress_protection": False,
         "listed": False,
         "owner": None,
-        "billing-account-id": WORKSPACE,
+        "billing-account-id": "opteryx",  # the platform's own account, as `public` has
         # `timestamp-ms` is NOT set here: it is a reserved lifecycle field that
         # `set_workspace_properties` refuses, and rightly - it is written by the
         # methods that own a workspace's lifecycle, not by a settings write.
@@ -134,37 +111,49 @@ def ensure_workspace(catalog, dry_run: bool) -> None:
     catalog.set_workspace_properties(properties, author=AUTHOR)
 
 
-def stage_table(catalog, label: str, table: str, dry_run: bool) -> str:
-    """Register one table at one scale factor. Returns a one-word outcome."""
-    collection = collection_for(label)
-    identifier = f"{collection}.{table}"
-
-    # `load_dataset` RAISES for an unknown name rather than returning None, so
-    # "already registered?" is the absence of that exception. This is what makes
-    # the script resumable: an interrupted run is re-run, not unpicked.
+def stage_table(catalog, source: Path, label: str, table: str, dry_run: bool) -> str:
+    """Upload and register one table at one scale factor. Returns a one-word outcome."""
+    from opteryx_catalog.catalog.manifest import build_parquet_manifest_entry_from_bytes
     from opteryx_catalog.exceptions import DatasetNotFound
 
-    try:
-        catalog.load_dataset(identifier)
-        return "exists"
-    except DatasetNotFound:
-        pass
+    identifier = f"{collection_for(label)}.{table}"
 
-    files = _staged_files(catalog, label, table)
+    # `load_dataset` RAISES for an unknown name rather than returning None.
+    try:
+        dataset = catalog.load_dataset(identifier)
+    except DatasetNotFound:
+        dataset = None
+    if dataset is not None and dataset.snapshot() is not None:
+        return "exists"
+
+    files = sorted((source / f"sf{label}" / table).glob("*.parquet"))
     if not files:
         return "missing"
-
     if dry_run:
         return f"would-register({len(files)})"
 
-    schema = _schema_from(catalog, files[0], table)
-    dataset = catalog.create_dataset(identifier, schema, author=AUTHOR)
+    if dataset is None:
+        schema = _schema_from(files[0].read_bytes(), table)
+        dataset = catalog.create_dataset(identifier, schema, author=AUTHOR)
+
+    entries = []
+    for file in files:
+        data = file.read_bytes()
+        # The suffix keeps a re-run from overwriting what an interrupted one uploaded.
+        path = f"{dataset.metadata.location}/data/{file.stem}-{secrets.token_hex(6)}.parquet"
+        entry = build_parquet_manifest_entry_from_bytes(
+            data, path, len(data), field_id_by_name=dataset.field_id_by_name()
+        )
+        out = dataset.io.new_output(path).create()
+        out.write(data)
+        out.close()
+        entries.append(entry.to_dict())
+
     dataset.add_files(
-        files=files,
+        entries=entries,
         author=AUTHOR,
         commit_message=f"stage TPC-H sf{label} {table}",
-        # Read no catalog relation: these bytes came from a staging prefix, not
-        # from a dataset anyone can name.
+        # Read no catalog relation: these bytes were generated, not queried.
         read_sources=[],
     )
     return f"registered({len(files)})"
@@ -172,6 +161,7 @@ def stage_table(catalog, label: str, table: str, dry_run: bool) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True, help="Directory holding sf<label>/")
     parser.add_argument("--scale", nargs="*", default=list(SCALES), choices=list(SCALES))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -186,7 +176,7 @@ def main() -> int:
         for table in TABLES:
             started = time.monotonic()
             try:
-                outcome = stage_table(catalog, label, table, args.dry_run)
+                outcome = stage_table(catalog, args.source, label, table, args.dry_run)
             except Exception as exc:
                 failures += 1
                 print(f"  {table:<10} FAILED  {type(exc).__name__}: {exc}")

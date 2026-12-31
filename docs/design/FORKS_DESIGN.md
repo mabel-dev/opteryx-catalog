@@ -613,23 +613,23 @@ NOT built: `Custom.Forks.Count` on an upstream.
 
 ## 11. Billing
 
-A fork occupies no storage until it drifts, and then only its own new files:
-the borrowed bytes are billed once, to the upstream. This is a change from the
-copy design, where the caller owned and paid for the bytes, and it is the
-intended one — sample data costs nothing to try. Compute and egress are
-unchanged. `Custom.Forks.Count` on a dataset is also the honest answer to "why
+Making a fork is free: the CLONE statement bills nothing. Once made, a fork is
+billed like any other dataset (architect, 2026-12-31): queries on it, and storage
+on its full size, borrowed files included, although those files are stored only
+once, by the upstream. Reading `samples` itself is free, as `public` is. `Custom.Forks.Count` on a dataset is also the honest answer to "why
 is my storage not going down after that compaction" (§5.1).
 
 ## 12. Rollout
 
 > **Step 3 is done for the small scale factors.** The `samples` workspace is
 > real - `egress_protection` OFF, `listed` OFF, reservation marker cleared -
-> and `scripts/stage_sample_workspace.py` registers the staged bundles as
-> datasets. sf001, sf01 and sf1 are registered; sf5 and sf10 are the remaining
+> and `scripts/stage_sample_workspace.py` registers the generated bundles as
+> datasets, in each dataset's own location (since 2026-12-31; until then they
+> were registered in place, at `gs://opteryx/tpch/`). sf001, sf01 and sf1 are registered; sf5 and sf10 are the remaining
 > ~4.3 GB and are the same command with `--scale 5 10`.
 >
-> Registration reads each file ONCE, to build its manifest entry, and that is
-> the only time anything reads them: every fork afterwards is a manifest write.
+> Registration builds each manifest entry ONCE, from the local file before it is
+> uploaded, and nothing reads it back: every fork afterwards is a manifest write.
 > The script is resumable - an already-registered dataset is skipped - so an
 > interrupted run is re-run rather than unpicked.
 
@@ -683,8 +683,8 @@ All three are now covered by tests that assert the SHAPE of the call rather than
 its effect, since the shape is what was wrong each time.
 
 Also confirmed live, which is the point of having done it: a fork's manifest
-names the staged file at `gs://opteryx/tpch/...` while the fork's own location
-is under `gs://opteryx_data/...`, so the borrowed bytes are outside anything
+names the upstream's file (then at `gs://opteryx/tpch/...`) while the fork's own
+location is elsewhere, so the borrowed bytes are outside anything
 that could reclaim them; the upstream's `pinned_snapshot_ids` reports the
 fork's base; and dropping a forked upstream is refused by name.
 
