@@ -15,7 +15,7 @@ The script goes smallest first and is resumable: a table that already has data i
 skipped, and one an interrupted run left empty is completed.
 
 The files are `<source>/sf<label>/<table>/part-*.parquet`, the layout
-`generate_tpch_samples.py --keep` leaves in its work directory.
+`generate_tpch_samples.py` leaves in its work directory.
 
 Usage:
     python scripts/stage_sample_workspace.py --source /tmp/tpch_staging --dry-run

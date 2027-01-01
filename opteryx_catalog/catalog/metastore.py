@@ -154,6 +154,13 @@ class Dataset:
         engine takes whole rather than one Python int at a time."""
         raise NotImplementedError()
 
+    def partition_values(self, field_id: int, snapshot_id: int) -> dict[str, Any]:
+        """``{data_file_path: value}``: what a data file's rows hold in the column
+        `field_id` when the file leaves the column out because it is partitioned by it.
+        A file not listed reads as NULL. None are, unless the implementation has such
+        files."""
+        return {}
+
     @property
     def metadata(self) -> Any:
         raise NotImplementedError()
