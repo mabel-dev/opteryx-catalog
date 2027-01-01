@@ -16,6 +16,7 @@ from opteryx_catalog.binding import CatalogBinding
 from opteryx_catalog.binding import clear_catalog_binding
 from opteryx_catalog.binding import read_catalog_binding
 from opteryx_catalog.binding import record_server_identity
+from opteryx_catalog.binding import set_google_service_account
 from opteryx_catalog.binding import write_catalog_binding
 from opteryx_catalog.exceptions import InvalidCatalogBinding
 from opteryx_catalog.exceptions import WorkspaceNotFound
@@ -363,3 +364,44 @@ def test_writing_a_binding_leaves_the_writes_property_alone():
     write_catalog_binding(fs, "lake", kind="iceberg", config={"uri": "x"}, updated_by="alice")
     assert read_catalog_binding(fs, "lake").allow_writes is True
     assert "writes" not in properties._data["catalog"]
+
+
+# --- the workspace's own Google service account, kept beside the binding -----
+
+ACCOUNT = "ws-3f9a1c@opteryx-workspaces.iam.gserviceaccount.com"
+
+
+def test_the_google_account_outlives_a_new_binding_and_a_cleared_one():
+    fs = _FakeFirestore()
+    version = write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    assert read_catalog_binding(fs, "lake").google_service_account is None
+    set_google_service_account(fs, "lake", ACCOUNT)
+    binding = read_catalog_binding(fs, "lake")
+    assert (binding.google_service_account, binding.version) == (ACCOUNT, version)
+    assert ACCOUNT not in repr(binding.config)
+
+    clear_catalog_binding(fs, "lake")
+    write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    assert read_catalog_binding(fs, "lake").google_service_account == ACCOUNT
+
+
+def test_a_google_account_named_in_the_config_is_not_the_workspaces():
+    fs = _FakeFirestore()
+    config = {"google-service-account": ACCOUNT, "google_service_account": ACCOUNT}
+    write_catalog_binding(fs, "lake", kind="iceberg", config=config, updated_by="mallory")
+    assert read_catalog_binding(fs, "lake").google_service_account is None
+
+
+@pytest.mark.parametrize(
+    "email", [None, "", "alice@example.com", f"{ACCOUNT}\n", f"x {ACCOUNT}", "ws-1@gmail.com"]
+)
+def test_only_a_service_accounts_email_is_recorded(email):
+    fs = _FakeFirestore()
+    write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    with pytest.raises(ValueError):
+        set_google_service_account(fs, "lake", email)
+
+
+def test_a_google_account_needs_a_workspace():
+    with pytest.raises(WorkspaceNotFound):
+        set_google_service_account(_FakeFirestore(), "nowhere", ACCOUNT)

@@ -198,6 +198,7 @@ def store():
             settings = {"owner": "house", "egress_protection": False, "billing-account-id": "b1"}
             if workspace == "public_iceberg":
                 settings |= {"owner": "justin", "writes": True}
+                settings["google-service-account"] = "ws-1@p.iam.gserviceaccount.com"
                 settings["catalog"] = {"kind": "iceberg", "warehouse": "public_iceberg"}
             store.document(f"{workspace}/$properties").set(settings)
         store.document("public/$policies/access/1").set(OPEN)
@@ -256,6 +257,7 @@ def test_the_swap(store, tmp_path):
     assert store.of("public_iceberg") == {} and store.of("elsewhere") == others
     properties = store.documents["public/$properties"]
     assert properties["owner"] == "house" and properties["writes"] is True
+    assert properties["google-service-account"] == "ws-1@p.iam.gserviceaccount.com"
     # The connection is not this workspace's name, whatever it happens to be called.
     assert properties["catalog"] == {"kind": "iceberg", "warehouse": "public_iceberg"}
     for path in kept.keys() - {"public/$properties"}:

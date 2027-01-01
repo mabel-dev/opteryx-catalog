@@ -64,7 +64,12 @@ connected Iceberg catalog. It is read back here because whoever opens the catalo
 needs both and should not read the document twice, but it is not part of the
 binding: writing a binding leaves it alone and it does not move `version`. So is
 `expire_snapshots`: whether `OPTIMIZE` may also remove the expired snapshots of its
-tables and delete their files.
+tables and delete their files. And so is `google-service-account`: the email of the
+Google account Opteryx made for this workspace alone, which the customer grants access
+to. It is kept out of the block because a binding write replaces the block, and losing
+the account would lose every grant the customer made to it. It is never part of
+`config`, which the customer writes: one who could name the account could name another
+workspace's.
 
 Writing a binding REPLACES the whole block, so the listing fields and the
 observed server identity do not survive it. That is the honest direction: a
@@ -102,6 +107,9 @@ WRITES_PROPERTY = "writes"
 # connected catalog's tables and deletes their files.
 EXPIRE_SNAPSHOTS_PROPERTY = "expire_snapshots"
 
+# `$properties` field: the email of the workspace's own Google service account.
+GOOGLE_SERVICE_ACCOUNT_PROPERTY = "google-service-account"
+
 # Keys the engine injects (workspace) or strips (connector, prefix) itself; a
 # config carrying them would be silently fought over, so it is rejected loudly.
 RESERVED_CONFIG_KEYS = ("workspace", "connector", "prefix")
@@ -112,6 +120,8 @@ _AUTH_MODES = (AUTH_MODE_AMBIENT, AUTH_MODE_STORED)
 
 # Kind names are identifiers the engine looks up in its code-side allowlist.
 _KIND = re.compile(r"^[a-z][a-z0-9_]*$")
+
+_SERVICE_ACCOUNT_EMAIL = re.compile(r"[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com")
 
 
 @dataclass
@@ -139,6 +149,8 @@ class CatalogBinding:
     allow_writes: bool = False
     # Its `expire_snapshots` property, likewise.
     expire_snapshots: bool = False
+    # The workspace's own Google service account, likewise. None: it has none.
+    google_service_account: str | None = None
 
 
 def _properties_ref(firestore_client, workspace: str):
@@ -227,6 +239,7 @@ def read_catalog_binding(firestore_client, workspace: str) -> CatalogBinding | N
         # Only a stored True allows writes; a value that is anything else does not.
         allow_writes=document.get(WRITES_PROPERTY) is True,
         expire_snapshots=document.get(EXPIRE_SNAPSHOTS_PROPERTY) is True,
+        google_service_account=document.get(GOOGLE_SERVICE_ACCOUNT_PROPERTY),
     )
 
 
@@ -314,6 +327,21 @@ def write_catalog_binding(
             }
         )
     return version
+
+
+def set_google_service_account(firestore_client, workspace: str, email: str) -> None:
+    """Record the Google service account made for `workspace`, and for no other.
+
+    Does not move the binding's `version`: like `writes`, whoever caches a connector
+    makes the account part of what it caches by. Raises `WorkspaceNotFound` for a
+    workspace with no `$properties` doc.
+    """
+    if not isinstance(email, str) or not _SERVICE_ACCOUNT_EMAIL.fullmatch(email):
+        raise ValueError(f"{email!r} is not a Google service account's email")
+    reference = _properties_ref(firestore_client, workspace)
+    if not reference.get().exists:
+        raise WorkspaceNotFound(f"Workspace does not exist: {workspace}")
+    reference.update({GOOGLE_SERVICE_ACCOUNT_PROPERTY: email})
 
 
 def record_server_identity(

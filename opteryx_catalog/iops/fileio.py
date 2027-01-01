@@ -131,8 +131,7 @@ class GcsFileIO(FileIO):
         from opteryx_catalog.iops.gcs import GcsFileIO as _GcsImpl
 
         # `properties` is accepted for interface parity with other FileIO
-        # implementations; the GCS impl reads its config from the ambient
-        # credentials and takes no constructor arguments.
+        # implementations; this adapter always uses the process's own credentials.
         self._impl = _GcsImpl()
 
     def new_input(self, location: str) -> InputFile:

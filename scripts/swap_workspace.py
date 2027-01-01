@@ -48,6 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from opteryx_catalog.binding import EXPIRE_SNAPSHOTS_PROPERTY
+from opteryx_catalog.binding import GOOGLE_SERVICE_ACCOUNT_PROPERTY
 from opteryx_catalog.binding import WRITES_PROPERTY
 from opteryx_catalog.opteryx_catalog import EXTERNAL_TABLES_SUBCOLLECTION
 from opteryx_catalog.opteryx_catalog import MATERIALIZED_VIEW_TYPE
@@ -62,6 +63,7 @@ CONNECTION_SETTINGS = (
     WRITES_PROPERTY,
     "maintenance",
     EXPIRE_SNAPSHOTS_PROPERTY,
+    GOOGLE_SERVICE_ACCOUNT_PROPERTY,
 )
 # Carried from a trigger being replaced: whose authority it runs with, and the keys that
 # URLs already handed out were signed with.

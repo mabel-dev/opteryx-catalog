@@ -548,9 +548,15 @@ class GcsFileIO(FileIO):
 
     Implements a blackhole/capture pattern for manifest files and exposes
     `new_input`, `new_output`, `delete`, `exists`.
+
+    `credentials` is the google-auth credential every request is made with, None for
+    the process's own.
     """
 
-    def __init__(self):
+    # The storage client of `credentials`, None for the process's shared one.
+    _own_client = None
+
+    def __init__(self, credentials=None):
         # Track manifest paths and captured manifests
         self.manifest_paths: list[str] = []
         self.captured_manifests: list[tuple[str, bytes]] = []
@@ -559,7 +565,15 @@ class GcsFileIO(FileIO):
         self._read_cache = _ByteBudgetLRU()
 
         # Prepare requests session and set up credential refresh helper (token may expire)
-        self._credentials = _get_storage_credentials()
+        if credentials is None:
+            self._credentials = _get_storage_credentials()
+        else:
+            from google.cloud import storage
+
+            # No project: it is only for making and listing buckets, and naming none
+            # stops the client looking for the process's.
+            self._own_client = storage.Client(project=None, credentials=credentials)
+            self._credentials = self._own_client._credentials
         self._access_token = None
 
         def _refresh_credentials():
@@ -600,6 +614,13 @@ class GcsFileIO(FileIO):
 
         self._session = _get_shared_session()
 
+    def _storage_client(self):
+        if self._own_client is not None:
+            return self._own_client
+        from opteryx_catalog.clients import shared_storage_client
+
+        return shared_storage_client()
+
     def new_input(self, location: str) -> InputFile:
         return _GcsInputFile(location, self._session, self.get_access_token, self._read_cache)
 
@@ -635,9 +656,7 @@ class GcsFileIO(FileIO):
             raise OSError(f"Failed to delete '{location}' - status {response.status_code}")
 
     def delete_many(self, locations: list[str]) -> dict[str, str]:
-        from opteryx_catalog.clients import shared_storage_client
-
-        client = shared_storage_client()
+        client = self._storage_client()
         failures: dict[str, str] = {}
         for start in range(0, len(locations), DELETE_BATCH_SIZE):
             chunk = locations[start : start + DELETE_BATCH_SIZE]
@@ -781,10 +800,8 @@ class GcsFileIO(FileIO):
         if not prefix or not prefix.startswith("gs://"):
             raise ValueError(f"Not a gs:// prefix: {prefix!r}")
 
-        from opteryx_catalog.clients import shared_storage_client
-
         bucket_name, _, object_prefix = prefix.removeprefix("gs://").partition("/")
-        blobs = shared_storage_client().list_blobs(bucket_name, prefix=object_prefix)
+        blobs = self._storage_client().list_blobs(bucket_name, prefix=object_prefix)
         return [f"gs://{bucket_name}/{b.name}" for b in blobs]
 
     def list_files_with_stats(self, prefix: str) -> dict:
@@ -813,14 +830,12 @@ class GcsFileIO(FileIO):
             if prefix and prefix.startswith("gs://"):
                 import time as _time
 
-                from opteryx_catalog.clients import shared_storage_client
-
                 _, rest = prefix.split("://", 1)
                 parts = rest.split("/", 1)
                 bucket_name = parts[0]
                 object_prefix = parts[1] if len(parts) > 1 else ""
 
-                client = shared_storage_client()
+                client = self._storage_client()
                 blobs = client.list_blobs(bucket_name, prefix=object_prefix)
                 now_ms = int(_time.time() * 1000)
                 stats = {}
