@@ -22,6 +22,7 @@ WHAT THE NEW `--to` IS MADE OF
 - Access rules, favourites, fieldnotes, secrets and the billing record: `--to`'s, untouched.
 - For a trigger or task both have: `--to`'s `runs-as`, signal URL keys and subscribers.
 - For a foreign key both have: `--to`'s cardinality, which `ADD CONSTRAINT` cannot state.
+- Unique keys: both's. One only `--to` has is added, unless its table or its name is taken.
 
 BEFORE APPLYING, stop everything that writes to either workspace. `apply` refuses if a
 document has changed since the plan, because the change would be lost.
@@ -50,6 +51,7 @@ from opteryx_catalog.binding import EXPIRE_SNAPSHOTS_PROPERTY
 from opteryx_catalog.binding import WRITES_PROPERTY
 from opteryx_catalog.opteryx_catalog import EXTERNAL_TABLES_SUBCOLLECTION
 from opteryx_catalog.opteryx_catalog import MATERIALIZED_VIEW_TYPE
+from opteryx_catalog.opteryx_catalog import UNIQUE_KEYS_SUBCOLLECTION
 from opteryx_catalog.opteryx_catalog import OpteryxCatalog
 
 PROPERTIES = "$properties"
@@ -252,6 +254,14 @@ def _relationships(tree: dict) -> dict:
     }
 
 
+def _unique_keys(tree: dict) -> dict:
+    """Unique keys, by (collection, 'table', name) and the column each is on."""
+    return {
+        (*key[:3], tree[path].get("column")): tree[path]
+        for key, path in _by_holder(tree, UNIQUE_KEYS_SUBCOLLECTION).items()
+    }
+
+
 class Plan:
     def __init__(self, source: str, target: str, before: dict):
         self.source, self.target = source, target
@@ -360,6 +370,7 @@ class Plan:
                         f"trigger {name}: {field} becomes {new.get(field)!r}, "
                         f"was {old.get(field)!r}"
                     )
+        self._carried_unique_keys()
         # ADD CONSTRAINT records many_to_one whatever the relationship is.
         made = _relationships(self.made)
         for key, old in _relationships(self.old).items():
@@ -380,6 +391,32 @@ class Plan:
             here = self.made.get(path, {}) if path.count("/") == 1 else {}
             if here and "$" not in path and data.get("description"):
                 here["description"] = here.get("description") or data["description"]
+
+    def _carried_unique_keys(self) -> None:
+        made, tables = _unique_keys(self.made), _listed_tables(self.made)
+        taken = {
+            key
+            for held in ("relationships", UNIQUE_KEYS_SUBCOLLECTION)
+            for key in _by_holder(self.made, held)
+        }
+        for key, data in _unique_keys(self.old).items():
+            collection, _, table, _ = key
+            if key in made or f"{collection}.{table}" not in tables:
+                continue
+            if (*key[:3], data["name"]) in taken:  # named among the losses
+                continue
+            record = f"{self.target}/{collection}/{EXTERNAL_TABLES_SUBCOLLECTION}/{table}"
+            self.made.setdefault(
+                record, {"workspace": self.target, "collection": collection, "name": table}
+            )
+            self.made[f"{record}/{UNIQUE_KEYS_SUBCOLLECTION}/{data['name']}"] = data
+            self.notes.append(f"unique key {collection}.{table} / {data['name']} is kept")
+            # As `declare_unique_key` does to the foreign keys already on the column.
+            for link, row in _relationships(self.made).items():
+                declared = link[:4] == key and row.get("origin") != "inferred"
+                if declared and row.get("cardinality") == "many_to_one":
+                    row["cardinality"] = "one_to_one"
+                    row["cardinality-without-key"] = "many_to_one"
 
     def _differences(self) -> None:
         old, new = _objects(self.old), _objects(self.new)
@@ -404,6 +441,7 @@ class Plan:
         lost = {}
         for what, found in (
             ("relationships", _relationships),
+            ("unique keys", _unique_keys),
             ("tags", lambda tree: _by_holder(tree, "tags")),
         ):
             kept = found(self.made)

@@ -625,6 +625,8 @@ The queries this package makes, and the index each needs:
 | `impact.find_impacted` | `datasets` | `sources` | `COLLECTION_GROUP_CONTAINS` ✅ exists |
 | `impact.find_readers` | `snapshots` | `` `read-source-keys` `` | `COLLECTION_GROUP_CONTAINS` ✅ exists |
 | `list_relationships` | `relationships` | `` `references-*` `` | composite ✅ exists |
+| `list_workspace_relationships` | `relationships` | `workspace` | single field ✅ exists |
+| `list_workspace_unique_keys` | `unique-keys` | `workspace` | single field ✅ exists |
 | listener lookups | `listeners` | `workspace`, `user` | composite ✅ exists |
 
 **Do not create these by hand.** They are declared as Terraform in

@@ -499,6 +499,52 @@ def test_a_foreign_key_keeps_its_cardinality(store, tmp_path, capsys, name, was,
     assert store.documents[f"{at}/another"]["cardinality"] == "many_to_one"
 
 
+def test_unique_keys_are_carried_from_both(store, tmp_path, capsys):
+    def key(workspace, path, table, name, column):
+        row = {"name": name, "workspace": workspace, "collection": "sec", "dataset": table}
+        place = f"{workspace}/sec/{path}/{table}/unique-keys/{name}"
+        store.document(place).set({**row, "column": column})
+
+    def link(name, column):
+        store.document(f"public_iceberg/sec/external-tables/nvd/relationships/{name}").set(
+            {
+                "name": name,
+                "workspace": "public_iceberg",
+                "collection": "sec",
+                "dataset": "nvd",
+                "column": column,
+                "references-workspace": "public_iceberg",
+                "references-collection": "sec",
+                "references-dataset": "other",
+                "references-column": "id",
+                "cardinality": "many_to_one",
+                "origin": "asserted",
+            }
+        )
+
+    key("public_iceberg", "external-tables", "nvd", "theirs", "cwe")
+    key("public", "datasets", "nvd", "same_column", "cwe")
+    key("public", "datasets", "nvd", "ours", "cve")
+    key("public", "datasets", "nvd", "theirs_too", "score")
+    link("theirs_too", "cwe")
+    link("fk", "cve")
+    assert plan(store, tmp_path / "p") == 0
+    said = capsys.readouterr().out
+    assert "unique key sec.nvd / ours is kept" in said
+    assert "LOST: 1 unique keys, on sec.nvd" in said, "its name is a foreign key's"
+    apply(store, tmp_path / "p")
+    at = "public/sec/external-tables/nvd"
+    held = {p.rsplit("/", 1)[1]: d for p, d in store.documents.items() if f"{at}/unique-keys/" in p}
+    assert {name: d["column"] for name, d in held.items()} == {"theirs": "cwe", "ours": "cve"}
+    assert {d["workspace"] for d in held.values()} == {"public"}
+    links = {name: store.documents[f"{at}/relationships/{name}"] for name in ("fk", "theirs_too")}
+    assert (links["fk"]["cardinality"], links["fk"]["cardinality-without-key"]) == (
+        "one_to_one",
+        "many_to_one",
+    )
+    assert links["theirs_too"]["cardinality"] == "many_to_one"
+
+
 def test_losses_are_named(store, tmp_path, capsys):
     store.document("public/sec/datasets/nvd/relationships/r").set({"name": "r"})
     store.document("public/sec/datasets/nvd").update({"description": "CVEs"})

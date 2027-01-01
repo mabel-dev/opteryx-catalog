@@ -297,6 +297,13 @@ RELATIONSHIPS_SUBCOLLECTION = "relationships"
 # that decision with the date in hand.
 RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION = "relationship-suppressions"
 
+# Subcollection under a table's record holding the unique keys DECLARED ON it, one document
+# per key, its id the constraint name: `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE (column)
+# NOT ENFORCED`. Apart from `relationships` because everything that reads those expects a
+# far end. Nothing is enforced; what a key does is make the foreign keys on its column
+# one-to-one (`_raised_cardinality`).
+UNIQUE_KEYS_SUBCOLLECTION = "unique-keys"
+
 # Subcollection under a dataset document holding that dataset's snapshot tags -
 # one document per tag, keyed by the NORMALIZED tag name. The document id doing
 # the naming is the point: uniqueness is then Firestore's (a create-if-absent
@@ -436,6 +443,27 @@ def relationship_pair_digest(
         for part in (column, references_collection, references_dataset, references_column)
     )
     return hashlib.blake2b(payload.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def _keyed(rows: Iterable[dict], column: str | None) -> bool:
+    """Whether any of these constraints is declared on `column`."""
+    return any((row.get("column") or "").casefold() == (column or "").casefold() for row in rows)
+
+
+def _raised_cardinality(cardinality: str, has_unique_key: bool) -> dict:
+    """The cardinality fields of a foreign key whose statement or proposal said `cardinality`.
+
+    A unique key on the near column makes many-to-one one-to-one. That is written onto the
+    relationship, not worked out by readers: odata.opteryx and jobs.opteryx read these
+    documents themselves. `cardinality-without-key` is what dropping the key goes back to,
+    and is None where no key changed it - so a row stored as one-to-one on its own account
+    is never lowered.
+    """
+    raised = has_unique_key and cardinality == "many_to_one"
+    return {
+        "cardinality": "one_to_one" if raised else cardinality,
+        "cardinality-without-key": cardinality if raised else None,
+    }
 
 
 def generated_constraint_name(
@@ -2563,6 +2591,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self._delete_subcollection(doc_ref.collection(TRIGGERS_SUBCOLLECTION))
         self._delete_subcollection(doc_ref.collection(RELATIONSHIPS_SUBCOLLECTION))
         self._delete_subcollection(doc_ref.collection(RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION))
+        self._delete_subcollection(doc_ref.collection(UNIQUE_KEYS_SUBCOLLECTION))
         # Subscriptions are a property of what they hang off - here, a
         # materialized view, whose drop routes through this method. Nothing is
         # left to notify about, and an ordinary dataset simply has none.
@@ -2672,8 +2701,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
         What moves, as documents: the dataset document (every field, so vector
         index definitions and the like ride along), `schemas`, `snapshots`,
-        `tags`, `relationships` and `relationship-suppressions` (their near
-        address rewritten), and the orphan quarantine, whose entries name paths
+        `tags`, `relationships`, `relationship-suppressions` and `unique-keys` (their
+        near address rewritten), and the orphan quarantine, whose entries name paths
         that have not changed. The maintenance `lease` does not: it is a claim
         by a holder that knows the dataset by its old name.
 
@@ -2761,6 +2790,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             (
                 self._relationship_suppressions_collection(collection, dataset_name),
                 self._relationship_suppressions_collection(new_collection, new_dataset_name),
+                _relocated,
+                (),
+            ),
+            (
+                self._unique_keys_collection(collection, dataset_name),
+                self._unique_keys_collection(new_collection, new_dataset_name),
                 _relocated,
                 (),
             ),
@@ -5371,7 +5406,11 @@ class OpteryxCatalog(SecretsMixin, Metastore):
 
     def _carry_relationships(self, old: tuple[str, str], new: tuple[str, str]) -> None:
         """Copy what table `old` declares, and the pairs its owner turned down, to `new`."""
-        for held in (self._relationships_collection, self._relationship_suppressions_collection):
+        for held in (
+            self._relationships_collection,
+            self._relationship_suppressions_collection,
+            self._unique_keys_collection,
+        ):
             for doc in held(*old).stream():
                 self._table_record_exists(*new)
                 moved = {**(doc.to_dict() or {}), "collection": new[0], "dataset": new[1]}
@@ -5405,6 +5444,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             LISTENERS_SUBCOLLECTION,
             RELATIONSHIPS_SUBCOLLECTION,
             RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION,
+            UNIQUE_KEYS_SUBCOLLECTION,
         ):
             self._delete_subcollection(reference.collection(subcollection))
         reference.delete()
@@ -5454,6 +5494,11 @@ class OpteryxCatalog(SecretsMixin, Metastore):
     def _relationship_suppressions_collection(self, collection: str, dataset_name: str):
         return self._table_record_ref(collection, dataset_name).collection(
             RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION
+        )
+
+    def _unique_keys_collection(self, collection: str, dataset_name: str):
+        return self._table_record_ref(collection, dataset_name).collection(
+            UNIQUE_KEYS_SUBCOLLECTION
         )
 
     def _materialized_views_reading(self, dataset_identifier: str) -> set[str]:
@@ -6221,6 +6266,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         the generated one is making exactly the claim the proposal made; if that
         wrote a second document, the proposal would sit beside the asserted row
         and be re-proposed on every subsequent run.
+
+        CARDINALITY. The statement cannot say one, so the engine always passes
+        `many_to_one`, and that is a default rather than somebody's claim. A
+        confirmed proposal therefore keeps the `one_to_one` its owner was shown;
+        any other `cardinality` passed here is taken as given. A unique key on
+        the near column then makes many-to-one one-to-one.
         """
         if not author:
             raise ValueError("author must be provided when declaring a relationship")
@@ -6232,48 +6283,59 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self._assert_related_tables((collection, dataset_name), (far_collection, far_dataset))
 
         relationships = self._relationships_collection(collection, dataset_name)
+        unique_keys = self._unique_keys_collection(collection, dataset_name)
         digest = relationship_pair_digest(column, far_collection, far_dataset, references_column)
 
-        # The proposal this statement might be confirming, found either way it
-        # can be named: by the generated name the Studio's confirm button sends
-        # back, or by the pair, for an owner who typed a name of their own.
-        proposal = None
-        named = relationships.document(constraint_name).get()
-        if named.exists:
-            existing = named.to_dict() or {}
-            if existing.get("origin") == "inferred":
-                proposal = named
-            else:
+        # One transaction with `declare_unique_key`'s, so that a key declared at the same
+        # moment cannot miss this row nor this row miss the key. Every read comes first.
+        @firestore.transactional
+        def _declare(transaction) -> bool:
+            held = {
+                doc.id: doc.to_dict() or {} for doc in relationships.stream(transaction=transaction)
+            }
+            keys = {
+                doc.id: doc.to_dict() or {} for doc in unique_keys.stream(transaction=transaction)
+            }
+
+            # The proposal this statement might be confirming, found either way it
+            # can be named: by the generated name the Studio's confirm button sends
+            # back, or by the pair, for an owner who typed a name of their own.
+            confirmed = None
+            if constraint_name in held and held[constraint_name].get("origin") == "inferred":
+                confirmed = constraint_name
+            elif constraint_name in held or constraint_name in keys:
                 # The case the original error was written for, and it still
                 # fires: a second declaration cannot share a handle with the
                 # first, because the handle is all `DROP CONSTRAINT` has.
                 raise ValueError(
                     f"constraint {constraint_name} already exists on {collection}.{dataset_name}"
                 )
-        else:
-            # Streamed and filtered here rather than asked of Firestore. A
-            # `where` on `pair-digest` would need the field path backtick-quoted
-            # (every field this catalog stores is hyphenated, and an unquoted
-            # path must match `[a-zA-Z_][a-zA-Z_0-9]*`), and it would cost the
-            # same one read: this subcollection holds a dataset's own
-            # relationships, which number in the tens.
-            for candidate in relationships.stream():
-                data = candidate.to_dict() or {}
-                if data.get("origin") == "inferred" and data.get("pair-digest") == digest:
-                    proposal = candidate
-                    break
+            else:
+                for name, data in held.items():
+                    if data.get("origin") == "inferred" and data.get("pair-digest") == digest:
+                        confirmed = name
+                        break
 
-        # An upgrade REPLACES the proposal's document rather than editing it,
-        # so a confirmation under a name of the owner's own choosing ends up
-        # under that name and the generated one is gone. Anything else leaves
-        # two handles for one relationship, only one of which drops it.
-        if proposal is not None and proposal.id != constraint_name:
-            relationships.document(proposal.id).delete()
+            proposed = held[confirmed] if confirmed is not None else {}
+            stated = cardinality
+            if cardinality == "many_to_one" and proposed.get("cardinality") == "one_to_one":
+                stated = "one_to_one"
 
-        proposed = (proposal.to_dict() or {}) if proposal is not None else {}
+            # An upgrade REPLACES the proposal's document rather than editing it,
+            # so a confirmation under a name of the owner's own choosing ends up
+            # under that name and the generated one is gone. Anything else leaves
+            # two handles for one relationship, only one of which drops it.
+            if confirmed is not None and confirmed != constraint_name:
+                transaction.delete(relationships.document(confirmed))
 
-        relationships.document(constraint_name).set(
-            {
+            transaction.set(
+                relationships.document(constraint_name),
+                _row(proposed, _raised_cardinality(stated, _keyed(keys.values(), column))),
+            )
+            return confirmed is not None
+
+        def _row(proposed: dict, cardinality_fields: dict) -> dict:
+            return {
                 "name": constraint_name,
                 "kind": "maps",
                 # The NEAR end, denormalised from the path this document already
@@ -6293,11 +6355,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 "references-collection": far_collection,
                 "references-dataset": far_dataset,
                 "references-column": references_column,
-                # Declared, never derived - nothing samples the data to check.
-                # A confirmation OVERWRITES whatever cardinality was inferred:
-                # the person saying many-to-one is the authority, and getting
-                # this wrong is how a fan-out join silently inflates a number.
-                "cardinality": cardinality,
+                # Declared, never measured - nothing samples the data to check.
+                **cardinality_fields,
                 "origin": "asserted",
                 "status": "active",
                 "asserted-by": author,
@@ -6318,10 +6377,11 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 "proposed-at-ms": proposed.get("proposed-at-ms"),
                 "proposed-by": proposed.get("proposed-by"),
             }
-        )
+
+        was_proposed = _declare(self.firestore_client.transaction())
 
         emit_audit(
-            "confirm_relationship" if proposal is not None else "declare_relationship",
+            "confirm_relationship" if was_proposed else "declare_relationship",
             resource_type=ResourceType.DATASET,
             workspace=self.workspace,
             collection=collection,
@@ -6442,8 +6502,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 "references-column": references_column,
                 # Inferred from the shape of the data, and the weakest part of
                 # the proposal: a cardinality read off statistics is a guess
-                # about a join's fan-out, which is why confirming overwrites it
-                # with what the person says.
+                # about a join's fan-out, shown to the person who confirms it.
                 "cardinality": cardinality,
                 "origin": "inferred",
                 "status": "unverified",
@@ -6586,7 +6645,10 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         author: str | None = None,
         missing_ok: bool = False,
     ) -> bool:
-        """Remove one declared relationship by name.
+        """Remove one constraint by name: a declared relationship, or a unique key.
+
+        `DROP CONSTRAINT` names a constraint without saying which kind, and the two
+        share one set of names on a table.
 
         Returns True if one was removed, False if there was none and
         `missing_ok` allowed that - a drop that silently matched nothing would
@@ -6616,6 +6678,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         doc_ref = self._relationships_collection(collection, dataset_name).document(constraint_name)
         snapshot = doc_ref.get()
         if not snapshot.exists:
+            if self._drop_unique_key(collection, dataset_name, constraint_name, author):
+                return True
             if missing_ok:
                 return False
             raise ConstraintNotFound(
@@ -6635,6 +6699,195 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             constraint=constraint_name,
         )
         return True
+
+    # -- Unique keys -----------------------------------------------------
+
+    def declare_unique_key(
+        self, dataset_identifier: str, constraint_name: str, column: str, author: str | None = None
+    ) -> None:
+        """Declare, without enforcing, that `column` holds no value twice.
+
+        `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE (column) NOT ENFORCED`. Nothing checks
+        it, now or later. The foreign keys on the column become one-to-one with it.
+        """
+        if not author:
+            raise ValueError("author must be provided when declaring a unique key")
+        collection, dataset_name = self._local_parts(dataset_identifier)
+        if not self._table_record_exists(collection, dataset_name):
+            raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
+        keys = self._unique_keys_collection(collection, dataset_name)
+        relationships = self._relationships_collection(collection, dataset_name)
+
+        @firestore.transactional
+        def _declare(transaction) -> None:
+            related = list(relationships.stream(transaction=transaction))
+            taken = {doc.id for doc in keys.stream(transaction=transaction)}
+            if constraint_name in taken | {doc.id for doc in related}:
+                raise ValueError(
+                    f"constraint {constraint_name} already exists on {collection}.{dataset_name}"
+                )
+            transaction.set(
+                keys.document(constraint_name),
+                {
+                    "name": constraint_name,
+                    # Its own address, for the workspace-wide read.
+                    "workspace": self.workspace,
+                    "collection": collection,
+                    "dataset": dataset_name,
+                    "column": column,
+                    "asserted-by": author,
+                    "asserted-at-ms": int(time.time() * 1000),
+                },
+            )
+            for doc in related:
+                data = doc.to_dict() or {}
+                # A proposal is a measurement, and takes the key into account when confirmed.
+                if data.get("origin") == "inferred" or not _keyed([data], column):
+                    continue
+                if data.get("cardinality") == "many_to_one":
+                    transaction.set(
+                        relationships.document(doc.id),
+                        _raised_cardinality("many_to_one", True),
+                        merge=True,
+                    )
+
+        _declare(self.firestore_client.transaction())
+
+        emit_audit(
+            "declare_unique_key",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            constraint=constraint_name,
+            column=column,
+        )
+
+    def _drop_unique_key(
+        self, collection: str, dataset_name: str, constraint_name: str, author: str | None
+    ) -> bool:
+        """Remove a unique key, and what it alone made of the foreign keys on its column.
+        Returns whether there was one."""
+        keys = self._unique_keys_collection(collection, dataset_name)
+        relationships = self._relationships_collection(collection, dataset_name)
+
+        @firestore.transactional
+        def _drop(transaction) -> bool:
+            held = {doc.id: doc.to_dict() or {} for doc in keys.stream(transaction=transaction)}
+            related = list(relationships.stream(transaction=transaction))
+            dropped = held.pop(constraint_name, None)
+            if dropped is None:
+                return False
+            transaction.delete(keys.document(constraint_name))
+            column = dropped.get("column")
+            if _keyed(held.values(), column):  # by another key
+                return True
+            for doc in related:
+                data = doc.to_dict() or {}
+                without_key = data.get("cardinality-without-key")
+                if without_key and _keyed([data], column):
+                    transaction.set(
+                        relationships.document(doc.id),
+                        _raised_cardinality(without_key, False),
+                        merge=True,
+                    )
+            return True
+
+        if not _drop(self.firestore_client.transaction()):
+            return False
+        emit_audit(
+            "drop_unique_key",
+            resource_type=ResourceType.DATASET,
+            workspace=self.workspace,
+            collection=collection,
+            resource=dataset_name,
+            author=author,
+            constraint=constraint_name,
+        )
+        return True
+
+    def list_unique_keys(self, dataset_identifier: str) -> list[dict]:
+        """Every unique key declared on this dataset, as plain dicts."""
+        keys = self._unique_keys_collection(*self._local_parts(dataset_identifier))
+        return [{"name": doc.id, **(doc.to_dict() or {})} for doc in keys.stream()]
+
+    def list_workspace_unique_keys(self) -> list[dict]:
+        """Every unique key declared in this workspace, as plain dicts, unauthorized.
+
+        One collection group query, on `list_workspace_relationships`' terms: the workspace
+        filter is all that confines it to one tenant, and a row from elsewhere is a hard
+        failure. REQUIRES collection-group scope on `unique-keys`.`workspace` (README,
+        "Firestore indexes").
+        """
+        from google.cloud.firestore_v1 import FieldFilter
+
+        query = self.firestore_client.collection_group(UNIQUE_KEYS_SUBCOLLECTION).where(
+            filter=FieldFilter("workspace", "==", self.workspace)
+        )
+        results = []
+        for doc in query.stream():
+            data = {"name": doc.id, **(doc.to_dict() or {})}
+            if data.get("workspace") != self.workspace:
+                raise ValueError(
+                    "collection group query returned a unique key from workspace "
+                    f"{data.get('workspace')!r} while reading {self.workspace!r}"
+                )
+            results.append(data)
+        return results
+
+    def constrained_column_renamed(
+        self, dataset_identifier: str, column: str, new_column: str, author: str | None = None
+    ) -> None:
+        """A column was renamed: the constraints that name it, here and on other tables,
+        follow it. Unlike a dropped column it is still the data they were declared about.
+
+        Proposals are left for the next inference run. Their name is a digest of the pair, so
+        one moved here would be proposed a second time under the new name.
+        """
+        collection, dataset_name = self._local_parts(dataset_identifier)
+        identifier = f"{collection}.{dataset_name}"
+
+        keys = self._unique_keys_collection(collection, dataset_name)
+        for key in self.list_unique_keys(identifier):
+            if _keyed([key], column):
+                keys.document(key["name"]).set({"column": new_column}, merge=True)
+
+        # A table can reference itself, so one row can change at both ends.
+        rows = {}
+        for end, found in (
+            ("column", self.list_relationships(identifier)),
+            ("references-column", self.find_relationships_to(identifier)),
+        ):
+            for row in found:
+                address = (row.get("collection"), row.get("dataset"), row.get("name"))
+                if (row.get(end) or "").casefold() != column.casefold():
+                    continue
+                if row.get("origin") == "inferred" or not all(address):
+                    continue
+                rows.setdefault(address, (row, {}))[1][end] = new_column
+        for (near_collection, near_dataset, name), (row, change) in rows.items():
+            now = {**row, **change}
+            change["pair-digest"] = relationship_pair_digest(
+                now["column"],
+                now["references-collection"],
+                now["references-dataset"],
+                now["references-column"],
+            )
+            self._relationships_collection(near_collection, near_dataset).document(name).set(
+                change, merge=True
+            )
+            emit_audit(
+                "repoint_relationship",
+                resource_type=ResourceType.DATASET,
+                workspace=self.workspace,
+                collection=near_collection,
+                resource=near_dataset,
+                author=author,
+                constraint=name,
+                renamed_column=f"{identifier}.{column}",
+                new_column=new_column,
+            )
 
     # -- Verification and decay (design §9) -----------------------------
     #
@@ -6871,12 +7124,19 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         told about because naming them would disclose a dataset they cannot
         read.
 
+        A unique key on the column goes: it said something about that column and
+        nothing else.
+
         Returns what it broke, including inbound rows, so the caller can notify
         the people who asserted them. That notification is the point: an
         inbound reference nobody is told about is a status field nobody reads.
         """
         collection, dataset_name = self._local_parts(dataset_identifier)
         detail = f"column {collection}.{dataset_name}.{column} was dropped"
+
+        for key in self.list_unique_keys(dataset_identifier):
+            if _keyed([key], column):
+                self._drop_unique_key(collection, dataset_name, key["name"], author)
 
         broken = []
         for row in self.list_relationships(dataset_identifier):

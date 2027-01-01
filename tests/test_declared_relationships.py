@@ -16,6 +16,7 @@ import re
 
 import pytest
 from test_materialized_views import _Batch
+from test_materialized_views import _Transaction as _BaseTransaction
 
 from opteryx_catalog.exceptions import ConstraintNotFound
 from opteryx_catalog.exceptions import DatasetNotFound
@@ -41,7 +42,7 @@ class _DocRef:
         self._exists = False
         self._subcollections = {}
 
-    def get(self):
+    def get(self, transaction=None):
         return _Doc(self.id, self._data, self._exists)
 
     def set(self, data, merge=False):
@@ -74,8 +75,17 @@ class _Collection:
             self._docs[doc_id] = _DocRef(doc_id, self._registry)
         return self._docs[doc_id]
 
-    def stream(self):
+    def stream(self, transaction=None):
+        # Firestore refuses a transaction's read once it has written.
+        assert transaction is None or not transaction.writes
         return [ref.get() for ref in self._docs.values() if ref._exists]
+
+
+class _Transaction(_BaseTransaction):
+    """Also merges, which a relationship's cardinality fields are written with."""
+
+    def set(self, ref, data, merge=False):
+        super().set(ref, {**ref.get().to_dict(), **data} if merge else data)
 
 
 # An unquoted Firestore property path must match this; anything else has to be
@@ -127,6 +137,9 @@ class _FirestoreClient:
 
     def batch(self):
         return _Batch()
+
+    def transaction(self):
+        return _Transaction()
 
     def collection_group(self, name):
         docs = []

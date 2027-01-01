@@ -215,6 +215,7 @@ def _catalog(*, dataset=None, extra=None):
         "collection": "coll",
         "dataset": "tbl",
     }
+    client.docs[OLD + ("unique-keys", "uk")] = {"collection": "coll", "dataset": "tbl"}
     client.docs[OLD + ("maintenance", "orphan-quarantine")] = {
         "entries": {f"{LOCATION}/data/stray.parquet": 123}
     }
@@ -302,6 +303,8 @@ def test_relationships_and_suppressions_travel_with_their_address_rewritten():
     assert relationship["references-dataset"] == "other"
     suppression = client.docs[NEW + ("relationship-suppressions", "s1")]
     assert (suppression["collection"], suppression["dataset"]) == ("newcoll", "newtbl")
+    key = client.docs[NEW + ("unique-keys", "uk")]
+    assert (key["collection"], key["dataset"]) == ("newcoll", "newtbl")
 
 
 def test_the_orphan_quarantine_is_carried_because_its_paths_are_still_true():
@@ -376,7 +379,7 @@ def test_a_transaction_firestore_refuses_as_too_big_says_so_and_changes_nothing(
     before = dict(client.docs)
     client.fail_commit = InvalidArgument("Request payload size exceeds the limit")
 
-    with pytest.raises(RenameTooLarge, match=r"9 documents to move.*Expire old snapshots"):
+    with pytest.raises(RenameTooLarge, match=r"10 documents to move.*Expire old snapshots"):
         catalog.rename_dataset("coll.tbl", "newcoll.newtbl", author="alice")
 
     assert client.docs == before
@@ -585,8 +588,8 @@ def test_emits_audit_record(capsys):
     assert record["detail"]["old_identifier"] == "coll.tbl"
     assert record["detail"]["new_identifier"] == "newcoll.newtbl"
     assert record["detail"]["location"] == LOCATION
-    # dataset doc + schema + 2 snapshots + tag + relationship + suppression + quarantine
-    assert record["detail"]["documents_moved"] == 8
+    # dataset doc + schema + 2 snapshots + tag + relationship + suppression + key + quarantine
+    assert record["detail"]["documents_moved"] == 9
 
 
 def test_unauthenticated_records_no_author(capsys):

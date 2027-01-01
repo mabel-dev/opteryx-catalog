@@ -397,12 +397,12 @@ def _plausible(near: ColumnProfile, far: ColumnProfile) -> bool:
 
 
 def _cardinality_of(near: ColumnProfile, far: ColumnProfile) -> str:
-    """The fan-out this pair looks like, which the owner then overrides.
+    """The fan-out this pair looks like, which the owner confirms with the pair.
 
     A guess, and the weakest thing in the proposal - it is read off distinct
-    counts, and getting it wrong is how a join silently inflates a number. That
-    is why confirming takes the cardinality from the statement rather than from
-    here.
+    counts, and getting it wrong is how a join silently inflates a number. The
+    statement that confirms a proposal cannot say a cardinality, so what is
+    proposed here is what the confirmed relationship keeps.
     """
     if near.non_null and near.cardinality >= KEY_UNIQUENESS * near.non_null:
         return "one_to_one"
