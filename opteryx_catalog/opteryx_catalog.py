@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from collections.abc import Iterable
 from dataclasses import dataclass
 from graphlib import CycleError
@@ -130,7 +131,8 @@ _RESERVATION_LOCK = threading.Lock()
 TRIGGERS_SUBCOLLECTION = "triggers"
 
 # What an externally-bound workspace records ABOUT a table that lives in the bound
-# catalog: its triggers and, for a materialized view, its registration. Kept apart from
+# catalog: its triggers, its declared relationships and, for a materialized view, its
+# registration. Kept apart from
 # the `datasets` subcollection, whose documents in such a workspace are a projection of
 # the bound catalog's listing (stub_projection) that every refresh rewrites and deletes.
 EXTERNAL_TABLES_SUBCOLLECTION = "external-tables"
@@ -1402,8 +1404,9 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         return self._collection_ref(collection).collection(EXTERNAL_TABLES_SUBCOLLECTION)
 
     def _table_record_ref(self, collection: str, name: str):
-        """The document a table's triggers and materialized-view registration hang off: its
-        dataset document, or for a table in the bound catalog its `external-tables` one."""
+        """The document a table's triggers, relationships and materialized-view registration
+        hang off: its dataset document, or for a table in the bound catalog its
+        `external-tables` one."""
         if self.tables_are_external:
             return self._external_tables_collection(collection).document(name)
         return self._dataset_doc_ref(collection, name)
@@ -5305,12 +5308,21 @@ class OpteryxCatalog(SecretsMixin, Metastore):
         self._refuse_drop_if_read(relative, self._materialized_views_reading(relative))
 
     def external_table_dropped(self, identifier: str, author: str) -> None:
-        """The bound catalog dropped the table: its triggers, and its registration if it
-        was a materialized view, go with it. A table made under the name later is another
+        """The bound catalog dropped the table: its triggers, its relationships, and its
+        registration if it was a materialized view, go with it. A table made under the name later is another
         table, and must not find them waiting."""
         if not author:
             raise ValueError("author must be provided when dropping a dataset")
         collection, name = self._local_parts(identifier)
+        # Other tables' relationships name this one whether or not it has a record.
+        self._after_external_change(
+            self._break_inbound_relationships,
+            collection,
+            name,
+            reason="dataset-dropped",
+            detail=f"dataset {collection}.{name} was dropped",
+            author=author,
+        )
         reference = self._table_record_ref(collection, name)
         doc = reference.get()
         if not doc.exists:
@@ -5341,13 +5353,59 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             )
         self.assert_name_free(*self._local_parts(new_identifier), "dataset")
 
-    def external_table_renamed(self, identifier: str) -> None:
-        """The bound catalog renamed the table: what was kept under its old name goes. That
-        is no trigger (`refuse_rename_of_external_table`), only the version it was last at."""
-        self._delete_external_record(self._table_record_ref(*self._local_parts(identifier)))
+    def external_table_renamed(
+        self, identifier: str, new_identifier: str | None = None, author: str | None = None
+    ) -> None:
+        """The bound catalog renamed the table: its relationships, in both directions, follow
+        it, and the rest of what was kept under its old name goes. That is no trigger
+        (`refuse_rename_of_external_table`), only the version it was last at."""
+        old = self._local_parts(identifier)
+        reference = self._table_record_ref(*old)
+        if new_identifier is not None:
+            new = self._local_parts(new_identifier)
+            self._carry_relationships(old, new)
+            self._after_external_change(
+                self._repoint_inbound_relationships, *old, *new, author=author
+            )
+        self._delete_external_record(reference)
+
+    def _carry_relationships(self, old: tuple[str, str], new: tuple[str, str]) -> None:
+        """Copy what table `old` declares, and the pairs its owner turned down, to `new`."""
+        for held in (self._relationships_collection, self._relationship_suppressions_collection):
+            for doc in held(*old).stream():
+                self._table_record_exists(*new)
+                moved = {**(doc.to_dict() or {}), "collection": new[0], "dataset": new[1]}
+                held(*new).document(doc.id).set(moved)
+
+    def external_table_described(self, identifier: str, description: str | None) -> None:
+        """Opteryx changed the description the bound catalog holds of a table: say the same
+        in the listing, where readers look, without waiting for its next refresh."""
+        collection, name = self._local_parts(identifier)
+        listed = self._dataset_doc_ref(collection, name)
+        if self.tables_are_external and listed.get().exists:
+            self._after_external_change(listed.update, {"description": description or None})
+
+    def _after_external_change(self, work: Callable, *args, **kwargs) -> None:
+        """Run what follows a change the bound catalog has already made. It cannot be taken
+        back, so a failure here is not the statement's."""
+        try:
+            work(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - the change already landed
+            logger.warning(
+                "%s failed after a change to a bound catalog's table: %s: %s",
+                getattr(work, "__name__", work),
+                type(exc).__name__,
+                exc,
+            )
 
     def _delete_external_record(self, reference) -> None:
-        for subcollection in (TRIGGERS_SUBCOLLECTION, "statement", LISTENERS_SUBCOLLECTION):
+        for subcollection in (
+            TRIGGERS_SUBCOLLECTION,
+            "statement",
+            LISTENERS_SUBCOLLECTION,
+            RELATIONSHIPS_SUBCOLLECTION,
+            RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION,
+        ):
             self._delete_subcollection(reference.collection(subcollection))
         reference.delete()
 
@@ -5389,12 +5447,12 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             )
 
     def _relationships_collection(self, collection: str, dataset_name: str):
-        return self._dataset_doc_ref(collection, dataset_name).collection(
+        return self._table_record_ref(collection, dataset_name).collection(
             RELATIONSHIPS_SUBCOLLECTION
         )
 
     def _relationship_suppressions_collection(self, collection: str, dataset_name: str):
-        return self._dataset_doc_ref(collection, dataset_name).collection(
+        return self._table_record_ref(collection, dataset_name).collection(
             RELATIONSHIP_SUPPRESSIONS_SUBCOLLECTION
         )
 
@@ -6106,6 +6164,14 @@ class OpteryxCatalog(SecretsMixin, Metastore):
     # Declared relationships
     # ------------------------------------------------------------------
 
+    def _assert_related_tables(self, near: tuple[str, str], far: tuple[str, str]) -> None:
+        """Raise unless both ends of a relationship are tables here. Of a table in a bound
+        catalog the engine has asked that already, and only the near one needs a record."""
+        ends = [near] if self.tables_are_external else [near, far]
+        for collection, name in ends:
+            if not self._table_record_exists(collection, name):
+                raise DatasetNotFound(f"Dataset not found: {collection}.{name}")
+
     def declare_relationship(
         self,
         dataset_identifier: str,
@@ -6160,14 +6226,10 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             raise ValueError("author must be provided when declaring a relationship")
 
         collection, dataset_name = self._local_parts(dataset_identifier)
-        if not self._dataset_doc_ref(collection, dataset_name).get().exists:
-            raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
-
         references = self._qualify(references_dataset)
         # Refuses a far end in another workspace, and does it before writing.
         far_collection, far_dataset = self._local_parts(references)
-        if not self._dataset_doc_ref(far_collection, far_dataset).get().exists:
-            raise DatasetNotFound(f"Dataset not found: {far_collection}.{far_dataset}")
+        self._assert_related_tables((collection, dataset_name), (far_collection, far_dataset))
 
         relationships = self._relationships_collection(collection, dataset_name)
         digest = relationship_pair_digest(column, far_collection, far_dataset, references_column)
@@ -6321,12 +6383,8 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             raise ValueError(f"confidence must be between 0 and 1, got {confidence!r}")
 
         collection, dataset_name = self._local_parts(dataset_identifier)
-        if not self._dataset_doc_ref(collection, dataset_name).get().exists:
-            raise DatasetNotFound(f"Dataset not found: {collection}.{dataset_name}")
-
         far_collection, far_dataset = self._local_parts(self._qualify(references_dataset))
-        if not self._dataset_doc_ref(far_collection, far_dataset).get().exists:
-            raise DatasetNotFound(f"Dataset not found: {far_collection}.{far_dataset}")
+        self._assert_related_tables((collection, dataset_name), (far_collection, far_dataset))
 
         digest = relationship_pair_digest(column, far_collection, far_dataset, references_column)
 

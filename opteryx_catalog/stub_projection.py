@@ -15,8 +15,8 @@ dataset documents. Each carries
 
 plus, when the caller collected them, an inline `schema`, a `statistics`
 block, and the structural facts a foreign catalog's own metadata already
-knows: `timestamp-ms` (last modified), `sort-orders` and `partition-columns`.
-The last two are spelled the way odata already reads them, so an external
+knows: `timestamp-ms` (last modified), `description`, `sort-orders` and
+`partition-columns`. The last two are spelled the way odata already reads them, so an external
 table reports its last-modified time and its `ordered`/`orderBy` with no
 special case anywhere and no extra read. The `external-catalog` marker is what keeps everything snapshot-hungry
 (compaction, the dropped sweep, `DatasetInfo` sort-order resolution) from
@@ -118,6 +118,7 @@ PROJECTED_FIELDS = {
     "timestamp_ms": "timestamp-ms",
     "sort_orders": "sort-orders",
     "partition_columns": "partition-columns",
+    "description": "description",
     # Where this dataset's statistics manifest is, spelled the way a SNAPSHOT
     # spells it, because it is the same thing in the same format read by the
     # same code - `Dataset.describe` resolves a snapshot's `manifest_list` and

@@ -21,6 +21,7 @@ WHAT THE NEW `--to` IS MADE OF
 - Settings: `--to`'s, with only the connection and the settings about it from `--from`.
 - Access rules, favourites, fieldnotes, secrets and the billing record: `--to`'s, untouched.
 - For a trigger or task both have: `--to`'s `runs-as`, signal URL keys and subscribers.
+- For a foreign key both have: `--to`'s cardinality, which `ADD CONSTRAINT` cannot state.
 
 BEFORE APPLYING, stop everything that writes to either workspace. `apply` refuses if a
 document has changed since the plan, because the change would be lost.
@@ -241,6 +242,16 @@ def _by_holder(tree: dict, subcollection: str) -> dict:
     return found
 
 
+def _relationships(tree: dict) -> dict:
+    """Foreign keys, by (collection, 'table', name) and the columns they join, which tell one
+    from another whatever it is called."""
+    fields = ("column", "references-collection", "references-dataset", "references-column")
+    return {
+        (*key[:3], *(tree[path].get(field) for field in fields)): tree[path]
+        for key, path in _by_holder(tree, "relationships").items()
+    }
+
+
 class Plan:
     def __init__(self, source: str, target: str, before: dict):
         self.source, self.target = source, target
@@ -349,6 +360,15 @@ class Plan:
                         f"trigger {name}: {field} becomes {new.get(field)!r}, "
                         f"was {old.get(field)!r}"
                     )
+        # ADD CONSTRAINT records many_to_one whatever the relationship is.
+        made = _relationships(self.made)
+        for key, old in _relationships(self.old).items():
+            new, kept = made.get(key), old.get("cardinality")
+            if new and kept not in (None, "many_to_one") and new["cardinality"] == "many_to_one":
+                self.notes.append(
+                    f"foreign key {key[0]}.{key[2]} / {new['name']} is {kept}, not many_to_one"
+                )
+                new["cardinality"] = kept
         made = _by_holder(self.made, "listeners")
         for key, path in _by_holder(self.old, "listeners").items():
             collection, holder, name, user = key
@@ -382,10 +402,16 @@ class Plan:
                     f"trigger {key[3]} on {key[0]}.{key[2]} (runs {wanted}) has no counterpart",
                 )
         lost = {}
+        for what, found in (
+            ("relationships", _relationships),
+            ("tags", lambda tree: _by_holder(tree, "tags")),
+        ):
+            kept = found(self.made)
+            for key in found(self.old):
+                if key not in kept:
+                    lost.setdefault(what, []).append(f"{key[0]}.{key[2]}")
         for path, data in self.old.items():
             parts = path.split("/")
-            if len(parts) == 6 and parts[4] in ("relationships", "tags"):
-                lost.setdefault(parts[4], []).append(f"{parts[1]}.{parts[3]}")
             if len(parts) == 4 and parts[2] == "datasets" and data.get("description"):
                 now = self.made.get(path, {}).get("description")
                 if not now:

@@ -467,6 +467,38 @@ def test_a_collection_keeps_its_description(store, tmp_path):
     assert store.documents["public/sec"]["description"] == "Security"
 
 
+@pytest.mark.parametrize(
+    ("was", "is_now", "becomes"),
+    [
+        ("one_to_one", "many_to_one", "one_to_one"),
+        ("many_to_one", "many_to_one", "many_to_one"),
+        ("many_to_one", "one_to_one", "one_to_one"),
+    ],
+)
+@pytest.mark.parametrize("name", ["fk", "typed_afresh"])
+def test_a_foreign_key_keeps_its_cardinality(store, tmp_path, capsys, name, was, is_now, becomes):
+    def link(path, workspace, name, column, cardinality):
+        row = {
+            "name": name, "workspace": workspace, "collection": "sec", "dataset": "nvd",
+            "column": column, "references-workspace": workspace, "references-collection": "sec",
+            "references-dataset": "other", "references-column": "id", "cardinality": cardinality,
+        }  # fmt: skip
+        store.document(f"{workspace}/sec/{path}/nvd/relationships/{name}").set(row)
+
+    link("datasets", "public", "fk", "cve", was)
+    link("external-tables", "public_iceberg", name, "cve", is_now)
+    link("external-tables", "public_iceberg", "another", "cwe", "many_to_one")
+    assert plan(store, tmp_path / "p") == 0
+    said = capsys.readouterr().out
+    assert "LOST: 1 relationships" not in said
+    assert (f"sec.nvd / {name} is one_to_one" in said) == (was == "one_to_one")
+    apply(store, tmp_path / "p")
+    at = "public/sec/external-tables/nvd/relationships"
+    found = store.documents[f"{at}/{name}"]
+    assert (found["cardinality"], found["references-workspace"]) == (becomes, "public")
+    assert store.documents[f"{at}/another"]["cardinality"] == "many_to_one"
+
+
 def test_losses_are_named(store, tmp_path, capsys):
     store.document("public/sec/datasets/nvd/relationships/r").set({"name": "r"})
     store.document("public/sec/datasets/nvd").update({"description": "CVEs"})
