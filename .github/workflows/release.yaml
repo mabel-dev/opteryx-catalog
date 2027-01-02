@@ -1,9 +1,9 @@
 name: release
 
-# The tag says who the release is for. Each goes to one place:
+# The tag says who the release is for:
 #   gar-X.Y.Z      our own services: Artifact Registry. The usual release.
-#   version-X.Y.Z  customers: PyPI. Rarer, so PyPI version numbers have gaps.
-# A version can be released to both, by giving its commit both tags.
+#   version-X.Y.Z  customers too: Artifact Registry, then PyPI. Rarer, so PyPI version
+#                  numbers have gaps.
 on:
   push:
     tags:
@@ -78,7 +78,6 @@ jobs:
       run: python -m build
 
     - name: Authenticate to Google Cloud
-      if: startsWith(github.ref_name, 'gar-')
       id: auth
       uses: google-github-actions/auth@v3
       with:
@@ -88,11 +87,23 @@ jobs:
         create_credentials_file: false
 
     - name: Publish package distributions to Artifact Registry
-      if: startsWith(github.ref_name, 'gar-')
       env:
         TWINE_USERNAME: oauth2accesstoken
         TWINE_PASSWORD: ${{ steps.auth.outputs.access_token }}
-      run: python -m twine upload --non-interactive --repository-url "${GAR_REPOSITORY_URL}" dist/*
+      run: |
+        set -euo pipefail
+        # A version- tag may follow a gar- one for the same version, and the registry
+        # refuses a file it already has.
+        if [[ "${GITHUB_REF_NAME}" == version-* ]]; then
+          WHEEL=$(basename dist/*.whl)
+          PACKAGE=$(echo "${WHEEL%%-*}" | tr _ -)
+          PUBLISHED=$(curl -fsS -u "${TWINE_USERNAME}:${TWINE_PASSWORD}" "${GAR_REPOSITORY_URL}simple/${PACKAGE}/")
+          if [[ "${PUBLISHED}" == *"${WHEEL}"* ]]; then
+            echo "${WHEEL} is already in Artifact Registry"
+            exit 0
+          fi
+        fi
+        python -m twine upload --non-interactive --repository-url "${GAR_REPOSITORY_URL}" dist/*
 
     - name: Publish package distributions to PyPI
       if: startsWith(github.ref_name, 'version-')
