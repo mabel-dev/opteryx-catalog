@@ -58,11 +58,14 @@ point-in-time projection for LISTING, and its age is the binding block's
 timestamp of their own. One freshness stamp, one meaning.
 
 Staleness is a listing-only concern - queries and permissions consult the
-external catalog, never these stubs - and refreshing is COST-IMPACTING, since
-it re-lists every namespace in a customer's catalog. So this is never
-scheduled and never auto-triggered: it runs when a person asks for it,
-through control.opteryx's `POST /v1/workspaces/{name}/catalog/sync`. Code that
-notices a stale-looking listing may RECOMMEND a refresh; it must not call one.
+external catalog, never these stubs. Two things keep them current. A table
+Opteryx itself writes has its one stub rewritten as the write lands
+(`list_table`), from metadata the writer already holds, so that costs the
+customer's catalog nothing. Changes made by anything else are only found by
+re-listing every namespace, which is COST-IMPACTING, so that is never
+scheduled and never auto-triggered: it runs when a person asks for it, through
+control.opteryx's `POST /v1/workspaces/{name}/catalog/sync`. Code that notices
+a stale-looking listing may RECOMMEND a refresh; it must not call one.
 
 Producing the listing is the caller's job - this module knows nothing about
 Iceberg, credentials or namespaces. It takes `[(collection, name), ...]` or
@@ -444,3 +447,148 @@ def sync_stub_datasets(
         total=total,
         synced_at_ms=synced_at_ms,
     )
+
+
+# ── one table, as Opteryx writes it ───────────────────────────────────────────
+
+# Iceberg's snapshot-summary key -> the statistic it is stored as.
+_SUMMARY_STATISTICS = {
+    "total-records": "row-count",
+    "total-data-files": "data-file-count",
+    "total-files-size": "total-file-size-bytes",
+    "total-delete-files": "delete-file-count",
+    "total-position-deletes": "position-delete-count",
+    "total-equality-deletes": "equality-delete-count",
+}
+
+
+def table_detail(dataset) -> dict:
+    """The `detail` of a loaded external table, all of it from the metadata document that
+    loading or committing already fetched: no manifest or data file is read.
+
+    Iceberg's `total-records` counts the rows of the table's data files, those its delete
+    files have since removed included, so they are taken off."""
+    metadata = dataset.metadata
+    snapshot = metadata.current_snapshot()
+    summary = {} if snapshot is None else dict(snapshot.summary or {})
+    try:
+        columns = dataset.schema().columns
+    except Exception:  # noqa: BLE001 - a type with no spelling here; the table still lists
+        columns = []
+    statistics = {
+        stored: int(summary[key])
+        for key, stored in _SUMMARY_STATISTICS.items()
+        if str(summary.get(key, "")).isdigit()
+    }
+    if "row-count" in statistics:
+        statistics["row-count"] -= statistics.get("position-delete-count", 0)
+    return {
+        "schema": [_stored_column(column, at) for at, column in enumerate(columns, start=1)],
+        "statistics": statistics,
+        "timestamp_ms": metadata.last_updated_ms,
+        "sort_orders": _sort_orders(metadata, columns),
+        "partition_columns": _partition_columns(metadata),
+        "description": getattr(metadata, "description", None),
+    }
+
+
+def _stored_column(column, position: int) -> dict:
+    entry = {
+        "id": getattr(column, "id", None) or position,
+        "name": column.name,
+        "type": column.type,
+        "nullable": bool(getattr(column, "nullable", True)),
+    }
+    for attribute in ("element_type", "precision", "scale"):
+        value = getattr(column, attribute, None)
+        if value is not None:
+            entry[attribute.replace("_", "-")] = value
+    return entry
+
+
+def _current(entries, current_id, attribute: str):
+    """The entry a `default-*-id` names, or the first."""
+    entries = list(entries or [])
+    named = [entry for entry in entries if getattr(entry, attribute, None) == current_id]
+    return next(iter(named or entries), None)
+
+
+def _sort_orders(metadata, columns) -> list:
+    """The sort order with its columns NAMED: a stub has no schema document to look an id
+    up in. Empty for a table with no order."""
+    order = _current(metadata.sort_orders, metadata.default_sort_order_id, "order_id")
+    names = {getattr(column, "id", None): column.name for column in columns}
+    fields = []
+    for field in getattr(order, "fields", None) or []:
+        direction = getattr(field.direction, "value", field.direction)
+        entry = {"source-id": field.source_id, "direction": str(direction or "asc").lower()}
+        if names.get(field.source_id):
+            entry["name"] = names[field.source_id]
+        if getattr(field, "transform", None) is not None:
+            entry["transform"] = str(field.transform)
+        fields.append(entry)
+    return [{"order-id": order.order_id, "fields": fields}] if fields else []
+
+
+def _partition_columns(metadata) -> list:
+    spec = _current(metadata.partition_specs, metadata.default_spec_id, "spec_id")
+    return [field.name for field in getattr(spec, "fields", None) or [] if field.name]
+
+
+def list_table(firestore_client, workspace: str, collection: str, name: str, detail: dict) -> None:
+    """Write one table's stub, as the write that changed it lands.
+
+    An older version never replaces a newer one: two commits land in one order and may
+    report in the other."""
+    _replace_stub(firestore_client, workspace, collection, name, detail)
+
+
+def unlist_table(firestore_client, workspace: str, collection: str, name: str) -> dict | None:
+    """Remove a table's stub. Returns the document it was, or None if there was none."""
+    return _replace_stub(firestore_client, workspace, collection, name, None)
+
+
+def _replace_stub(firestore_client, workspace, collection, name, detail) -> dict | None:
+    """Put `detail`'s stub (None: no stub) where the table's is, keeping the binding
+    block's count of them right. Returns the stub that was there.
+
+    Does nothing in a workspace bound to no catalog, or over a document that is not a stub."""
+    from google.cloud import firestore
+    from google.cloud.firestore_v1.field_path import FieldPath
+
+    properties = _properties_ref(firestore_client, workspace)
+    reference = (
+        firestore_client.collection(workspace)
+        .document(collection)
+        .collection(DATASETS_SUBCOLLECTION)
+        .document(name)
+    )
+
+    @firestore.transactional
+    def _replace(transaction) -> dict | None:
+        found = reference.get(transaction=transaction)
+        stored = (found.to_dict() or {}) if found.exists else None
+        block = (properties.get(transaction=transaction).to_dict() or {}).get("catalog")
+        if not block or (stored is not None and not stored.get(STUB_MARKER)):
+            return None
+        change = 0
+        if detail is None:
+            if stored is not None:
+                transaction.delete(reference)
+                change = -1
+        else:
+            document = _stub_document(workspace, collection, name, detail, stored)
+            if stored is None:
+                change = 1
+            elif stored == document or (stored.get("timestamp-ms") or 0) > (
+                document.get("timestamp-ms") or 0
+            ):
+                return stored
+            transaction.set(reference, document)
+        count = block.get("listing-count")
+        if change and isinstance(count, int):
+            path = FieldPath("catalog", "listing-count").to_api_repr()
+            transaction.update(properties, {path: max(0, count + change)})
+        return stored
+
+    return _replace(firestore_client.transaction())

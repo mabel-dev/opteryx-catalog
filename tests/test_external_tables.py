@@ -8,6 +8,7 @@ comparison of ids anywhere gives the wrong answer.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -459,3 +460,140 @@ def test_the_integrity_check_reads_the_records(catalog):
     catalog.drop_trigger("s.src", trigger, author="alice")
     kinds = {f["kind"] for f in audit_workspace(catalog.firestore_client, "ws")}
     assert kinds == {"dangling-trigger", "missing-source-trigger"}
+
+
+# ── the listing, kept as Opteryx writes ───────────────────────────────────────
+
+
+def external(rows="3", at=1_000, columns=("id",), snapshot=True, description=None, **summary):
+    """A table as its commit left it, with the metadata document's own attributes."""
+    fields = [SimpleNamespace(source_id=1, direction="asc", transform="identity")]
+    return SimpleNamespace(
+        schema=lambda: SimpleNamespace(
+            columns=[
+                SimpleNamespace(id=i, name=name, type="BIGINT", nullable=False)
+                for i, name in enumerate(columns, start=1)
+            ]
+        ),
+        metadata=SimpleNamespace(
+            current_snapshot=lambda: (
+                SimpleNamespace(summary={"total-records": rows, "total-data-files": "2", **summary})
+                if snapshot
+                else None
+            ),
+            last_updated_ms=at,
+            sort_orders=[SimpleNamespace(order_id=7, fields=fields)],
+            default_sort_order_id=7,
+            partition_specs=[SimpleNamespace(spec_id=0, fields=[SimpleNamespace(name="day")])],
+            default_spec_id=0,
+            description=description,
+        ),
+    )
+
+
+def listed(catalog, name="src"):
+    found = catalog._dataset_doc_ref("s", name).get()
+    return found.to_dict() if found.exists else None
+
+
+def bind(catalog, count):
+    """Bound, with a listing last counted at `count`."""
+    binding = {"kind": "iceberg", "listing-count": count}
+    catalog._catalog_ref.document("$properties").set({"owner": "alice", "catalog": binding})
+
+
+def recounted(catalog):
+    """The count written since, or None. The stand-in keeps a field path as one key."""
+    properties = catalog._catalog_ref.document("$properties").get().to_dict()
+    return properties.get("catalog.`listing-count`")
+
+
+def test_a_write_lists_the_table_as_it_left_it(catalog):
+    bind(catalog, 1)
+    catalog.external_table_changed("s.src", external(description="Events"))
+    assert listed(catalog) == {
+        "workspace": "ws",
+        "collection": "s",
+        "name": "src",
+        "external-catalog": True,
+        "schema": [{"id": 1, "name": "id", "type": "BIGINT", "nullable": False}],
+        "statistics": {"row-count": 3, "data-file-count": 2},
+        "timestamp-ms": 1_000,
+        "sort-orders": [
+            {
+                "order-id": 7,
+                "fields": [
+                    {"source-id": 1, "direction": "asc", "name": "id", "transform": "identity"}
+                ],
+            }
+        ],
+        "partition-columns": ["day"],
+        "description": "Events",
+    }
+    assert recounted(catalog) == 2
+
+    catalog.external_table_changed("s.src", external(rows="9", at=2_000, columns=("id", "v")))
+    assert listed(catalog)["statistics"]["row-count"] == 9
+    assert [column["name"] for column in listed(catalog)["schema"]] == ["id", "v"]
+
+
+def test_a_table_already_listed_is_not_counted_again(catalog):
+    catalog.external_table_changed("s.src", external())
+    bind(catalog, 1)
+    catalog.external_table_changed("s.src", external(rows="9", at=2_000))
+    assert recounted(catalog) is None
+
+
+def test_rows_removed_by_delete_files_are_not_counted(catalog):
+    catalog.external_table_changed("s.src", external(rows="9", **{"total-position-deletes": "2"}))
+    assert listed(catalog)["statistics"]["row-count"] == 7
+
+
+def test_an_older_version_reported_late_does_not_replace_a_newer_one(catalog):
+    catalog.external_table_changed("s.src", external(rows="9", at=2_000))
+    catalog.external_table_changed("s.src", external(rows="3", at=1_000))
+    assert listed(catalog)["statistics"]["row-count"] == 9
+
+
+def test_a_table_with_no_rows_yet_is_listed(catalog):
+    catalog.external_table_changed("s.src", external(snapshot=False))
+    assert "statistics" not in listed(catalog)
+    assert listed(catalog)["schema"]
+
+
+def test_dropping_a_table_unlists_it(catalog):
+    sync_stub_datasets(catalog.firestore_client, "ws", [("s", "src"), ("s", "other")])
+    bind(catalog, 2)
+    # It has no record: nothing but the listing says it was ever there.
+    catalog.external_table_dropped("s.src", author="alice")
+    assert listed(catalog) is None
+    assert listed(catalog, "other")
+    assert recounted(catalog) == 1
+
+
+def test_renaming_a_table_moves_its_listing(catalog):
+    catalog.external_table_changed("s.src", external(description="Events"))
+    before = listed(catalog)
+    catalog.external_table_renamed("s.src", "s.dst", author="alice")
+    assert listed(catalog) is None
+    assert listed(catalog, "dst") == {**before, "name": "dst"}
+
+
+def test_a_listing_that_cannot_be_written_does_not_fail_the_write(catalog):
+    with patch("opteryx_catalog.opteryx_catalog.list_table", side_effect=RuntimeError("down")):
+        catalog.external_table_changed("s.src", external())
+    assert listed(catalog) is None
+
+
+def test_a_workspace_bound_to_nothing_gains_no_listing(catalog):
+    catalog._catalog_ref.document("$properties").set({"owner": "alice"})
+    catalog.external_table_changed("s.src", external())
+    assert listed(catalog) is None
+
+
+def test_a_dataset_of_our_own_is_never_overwritten_or_removed(catalog):
+    own = {"name": "src", "location": "gs://ours"}
+    catalog._dataset_doc_ref("s", "src").set(own)
+    catalog.external_table_changed("s.src", external())
+    catalog._unlist_external_table("s", "src")
+    assert listed(catalog) == own

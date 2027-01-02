@@ -107,7 +107,11 @@ from .schedules import next_due_ms
 from .schedules import occurrences_between
 from .schedules import validate_schedule
 from .secrets.store import SecretsMixin
+from .stub_projection import PROJECTED_FIELDS
 from .stub_projection import STUB_MARKER
+from .stub_projection import list_table
+from .stub_projection import table_detail
+from .stub_projection import unlist_table
 from .webhooks import send_webhook
 from .webhooks.events import dataset_created_payload
 from .webhooks.events import dataset_deleted_payload
@@ -5358,6 +5362,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             detail=f"dataset {collection}.{name} was dropped",
             author=author,
         )
+        self._after_external_change(self._unlist_external_table, collection, name)
         reference = self._table_record_ref(collection, name)
         doc = reference.get()
         if not doc.exists:
@@ -5402,6 +5407,7 @@ class OpteryxCatalog(SecretsMixin, Metastore):
             self._after_external_change(
                 self._repoint_inbound_relationships, *old, *new, author=author
             )
+            self._after_external_change(self._relist_external_table, old, new)
         self._delete_external_record(reference)
 
     def _carry_relationships(self, old: tuple[str, str], new: tuple[str, str]) -> None:
@@ -5415,6 +5421,32 @@ class OpteryxCatalog(SecretsMixin, Metastore):
                 self._table_record_exists(*new)
                 moved = {**(doc.to_dict() or {}), "collection": new[0], "dataset": new[1]}
                 held(*new).document(doc.id).set(moved)
+
+    def external_table_changed(self, identifier: str, dataset) -> None:
+        """Opteryx created or changed a table in the bound catalog, and `dataset` is the
+        table as that left it: list it so, where readers look, without waiting for a
+        refresh. Nothing is raised, because the change has landed.
+
+        ONLY changes made through Opteryx arrive here; another engine's show after the
+        listing is next refreshed."""
+        collection, name = self._local_parts(identifier)
+
+        def _list() -> None:
+            list_table(
+                self.firestore_client, self.workspace, collection, name, table_detail(dataset)
+            )
+
+        self._after_external_change(_list)
+
+    def _unlist_external_table(self, collection: str, name: str) -> dict | None:
+        return unlist_table(self.firestore_client, self.workspace, collection, name)
+
+    def _relist_external_table(self, old: tuple[str, str], new: tuple[str, str]) -> None:
+        """Move a renamed table's listing to its new name."""
+        listed = self._unlist_external_table(*old)
+        if listed is not None:
+            detail = {key: listed.get(field) for key, field in PROJECTED_FIELDS.items()}
+            list_table(self.firestore_client, self.workspace, *new, detail)
 
     def external_table_described(self, identifier: str, description: str | None) -> None:
         """Opteryx changed the description the bound catalog holds of a table: say the same
