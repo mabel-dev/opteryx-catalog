@@ -17,6 +17,7 @@ from opteryx_catalog.binding import clear_catalog_binding
 from opteryx_catalog.binding import read_catalog_binding
 from opteryx_catalog.binding import record_server_identity
 from opteryx_catalog.binding import set_google_service_account
+from opteryx_catalog.binding import set_region
 from opteryx_catalog.binding import write_catalog_binding
 from opteryx_catalog.exceptions import InvalidCatalogBinding
 from opteryx_catalog.exceptions import WorkspaceNotFound
@@ -405,3 +406,36 @@ def test_only_a_service_accounts_email_is_recorded(email):
 def test_a_google_account_needs_a_workspace():
     with pytest.raises(WorkspaceNotFound):
         set_google_service_account(_FakeFirestore(), "nowhere", ACCOUNT)
+
+
+# --- the workspace's region, kept beside the binding -------------------------
+
+
+def test_the_region_is_read_beside_the_binding_and_outlives_a_new_one():
+    fs = _FakeFirestore()
+    version = write_catalog_binding(fs, "lake", kind="iceberg", updated_by="alice")
+    assert read_catalog_binding(fs, "lake").region is None
+    set_region(fs, "lake", "aws-us-east-1")
+    binding = read_catalog_binding(fs, "lake")
+    assert (binding.region, binding.version) == ("aws-us-east-1", version)
+
+    write_catalog_binding(fs, "lake", kind="iceberg", config={"uri": "x"}, updated_by="alice")
+    assert read_catalog_binding(fs, "lake").region == "aws-us-east-1"
+    set_region(fs, "lake", None)
+    assert read_catalog_binding(fs, "lake").region is None
+
+
+def test_a_region_named_in_the_config_is_not_the_workspaces():
+    fs = _FakeFirestore()
+    config = {"region": "aws-us-east-1"}
+    write_catalog_binding(fs, "lake", kind="iceberg", config=config, updated_by="mallory")
+    assert read_catalog_binding(fs, "lake").region is None
+
+
+def test_only_an_iceberg_workspace_can_be_moved():
+    fs = _FakeFirestore()
+    write_catalog_binding(fs, "erp", kind="postgres", updated_by="alice")
+    fs.collection("native").document("$properties").set({"owner": "alice"})
+    for workspace in ("erp", "native", "nowhere"):
+        with pytest.raises(InvalidCatalogBinding):
+            set_region(fs, workspace, "aws-us-east-1")

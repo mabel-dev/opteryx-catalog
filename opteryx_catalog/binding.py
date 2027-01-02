@@ -69,7 +69,9 @@ Google account Opteryx made for this workspace alone, which the customer grants 
 to. It is kept out of the block because a binding write replaces the block, and losing
 the account would lose every grant the customer made to it. It is never part of
 `config`, which the customer writes: one who could name the account could name another
-workspace's.
+workspace's. And so is `region`: where the workspace's tables are read and its results
+kept. Absent, as on nearly every workspace, means the default. Only the platform sets
+it, and what each name means is `opteryx_shared_services.regions`' to say, not ours.
 
 Writing a binding REPLACES the whole block, so the listing fields and the
 observed server identity do not survive it. That is the honest direction: a
@@ -109,6 +111,9 @@ EXPIRE_SNAPSHOTS_PROPERTY = "expire_snapshots"
 
 # `$properties` field: the email of the workspace's own Google service account.
 GOOGLE_SERVICE_ACCOUNT_PROPERTY = "google-service-account"
+
+# `$properties` field: the region whose services read this workspace.
+REGION_PROPERTY = "region"
 
 # Keys the engine injects (workspace) or strips (connector, prefix) itself; a
 # config carrying them would be silently fought over, so it is rejected loudly.
@@ -151,6 +156,8 @@ class CatalogBinding:
     expire_snapshots: bool = False
     # The workspace's own Google service account, likewise. None: it has none.
     google_service_account: str | None = None
+    # The workspace's region, likewise. None: the default one.
+    region: str | None = None
 
 
 def _properties_ref(firestore_client, workspace: str):
@@ -240,6 +247,7 @@ def read_catalog_binding(firestore_client, workspace: str) -> CatalogBinding | N
         allow_writes=document.get(WRITES_PROPERTY) is True,
         expire_snapshots=document.get(EXPIRE_SNAPSHOTS_PROPERTY) is True,
         google_service_account=document.get(GOOGLE_SERVICE_ACCOUNT_PROPERTY),
+        region=document.get(REGION_PROPERTY),
     )
 
 
@@ -342,6 +350,26 @@ def set_google_service_account(firestore_client, workspace: str, email: str) -> 
     if not reference.get().exists:
         raise WorkspaceNotFound(f"Workspace does not exist: {workspace}")
     reference.update({GOOGLE_SERVICE_ACCOUNT_PROPERTY: email})
+
+
+def set_region(firestore_client, workspace: str, region: str | None) -> None:
+    """Move `workspace` to `region`; None moves it back to the default.
+
+    Iceberg workspaces only: any other kind keeps something of its own in our bucket
+    in the default region. The caller checks that the region exists. Does not move the
+    binding's `version`, as `set_google_service_account` does not.
+    """
+    from google.cloud import firestore
+
+    binding = read_catalog_binding(firestore_client, workspace)
+    if binding is None or binding.kind != "iceberg":
+        raise InvalidCatalogBinding(
+            f"workspace {workspace!r} is not bound to an Iceberg catalog, so it can't be moved "
+            "to another region"
+        )
+    _properties_ref(firestore_client, workspace).update(
+        {REGION_PROPERTY: firestore.DELETE_FIELD if region is None else region}
+    )
 
 
 def record_server_identity(
